@@ -1,0 +1,37 @@
+# Environment & Secrets
+.env
+.env.local
+.env.*.local
+
+# Java / Maven
+backend/target/
+*.class
+*.jar
+*.war
+*.ear
+*.log
+
+# Local H2 database files
+backend/data/
+data/
+*.mv.db
+*.trace.db
+
+# Frontend (Day 2+)
+client/node_modules/
+client/dist/
+client/.vite/
+npm-debug.log*
+
+# Local tests (excluded from repo for now)
+backend/src/test/
+
+# IDEs & OS
+.idea/
+.vscode/
+*.iml
+.classpath
+.project
+.settings/
+.DS_Store
+Thumbs.db

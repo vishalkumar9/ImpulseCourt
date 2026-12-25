@@ -1,0 +1,53 @@
+server:
+  port: ${PORT:8080}
+
+spring:
+  application:
+    name: impulsecourt-backend
+  threads:
+    virtual:
+      enabled: true
+  servlet:
+    multipart:
+      max-file-size: 10MB
+      max-request-size: 10MB
+  datasource:
+    url: jdbc:h2:file:./data/impulsecourt;DB_CLOSE_DELAY=-1;AUTO_SERVER=TRUE
+    driver-class-name: org.h2.Driver
+    username: sa
+    password: ""
+  h2:
+    console:
+      enabled: true
+      path: /h2-console
+  jpa:
+    hibernate:
+      ddl-auto: update
+    open-in-view: false
+    properties:
+      hibernate:
+        format_sql: true
+
+sarvam:
+  base-url: https://api.sarvam.ai
+  api-key: ${SARVAM_API_KEY:}
+  live-mode: ${IMPULSECOURT_LIVE_MODE:true}
+  connect-timeout-ms: 5000
+  read-timeout-ms: 20000
+  models:
+    saaras: saaras:v4
+    prism: sarvam-prism
+    chat: sarvam-105b-conversations
+    bulbul: bulbul:v4-flash
+  tts:
+    default-language-code: hi-IN
+    default-speaker: ${SARVAM_TTS_SPEAKER:shubh_enhi_ads}
+    pace: 1.05
+    sample-rate: 22050
+  credit-shield:
+    rate-limit-per-minute: ${IMPULSECOURT_RATE_LIMIT_PER_MIN:30}
+    enable-opening-audio-cache: true
+
+logging:
+  level:
+    com.impulsecourt: INFO
