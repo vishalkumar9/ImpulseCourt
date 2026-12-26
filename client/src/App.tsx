@@ -367,7 +367,8 @@ export default function App() {
               className="text-xs rounded-xl px-2.5 py-2 bg-slate-50 border border-slate-200 text-slate-800 focus:outline-none focus:border-indigo-500"
             >
               <option value="hi-IN">Hinglish (hi-IN)</option>
-              <option value="en-IN">English (en-IN)</option>
+              <option value="mai-IN">Maithili (mai-IN)</option>
+              <option value="mr-IN">Marathi (mr-IN)</option>
             </select>
 
             <button
