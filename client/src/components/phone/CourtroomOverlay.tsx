@@ -1,0 +1,726 @@
+import { useEffect, useRef, useState } from 'react';
+import {
+  ArrowRight,
+  CheckCircle2,
+  Footprints,
+  Gavel,
+  Loader2,
+  Lock,
+  Mic,
+  Scissors,
+  Send,
+  ShieldAlert,
+  Square,
+  Ticket,
+  Volume2,
+  X,
+} from 'lucide-react';
+import type {
+  DefenseResponse,
+  GuardrailSummary,
+  InterceptResponse,
+  PersonaId,
+  TtsResult,
+} from '../../types';
+import { playBase64Audio, stopJudgeAudio } from '../../utils/audio';
+
+interface CourtroomOverlayProps {
+  intercept: InterceptResponse;
+  defense: DefenseResponse | null;
+  guardrail: GuardrailSummary | null;
+  persona: PersonaId;
+  languageCode: string;
+  isSubmitting: boolean;
+  onClose: () => void;
+  onCompletePayment: (amountInr: number) => void;
+  onSubmitTextDefense: (text: string, useCheatPass?: boolean) => Promise<void>;
+  onSubmitVoiceDefense: (audioBlob: Blob, filename: string) => Promise<void>;
+}
+
+const QUICK_DEFENSES = [
+  {
+    label: 'Empty Fridge Test',
+    quote: 'Fridge sach mein khali hai, simple dinner hai',
+  },
+  {
+    label: 'Coupon FOMO',
+    quote: '₹100 OFF coupon mil raha hai abhi!',
+  },
+  {
+    label: 'Work Stress',
+    quote: 'Office ka bahut stress hai, deadline se thak gaya',
+  },
+  {
+    label: 'Plea Deal Trim',
+    quote: 'Dessert aur junk hata ke under ₹240 rakhta hoon',
+  },
+];
+
+function personaTitle(persona: PersonaId): string {
+  switch (persona) {
+    case 'dadaji':
+      return 'Strict Dadaji / Mom';
+    case 'coach':
+      return 'Walk-Out Coach';
+    default:
+      return 'Forensic CA Didi';
+  }
+}
+
+export function CourtroomOverlay({
+  intercept,
+  defense,
+  guardrail,
+  persona,
+  languageCode,
+  isSubmitting,
+  onClose,
+  onCompletePayment,
+  onSubmitTextDefense,
+  onSubmitVoiceDefense,
+}: CourtroomOverlayProps) {
+  const [secondsLeft, setSecondsLeft] = useState(intercept.defenseWindowSeconds || 22);
+  const [typedExcuse, setTypedExcuse] = useState('');
+  const [isRecording, setIsRecording] = useState(false);
+  const [recordSeconds, setRecordSeconds] = useState(0);
+  const [micError, setMicError] = useState<string | null>(null);
+  const [isSpeaking, setIsSpeaking] = useState(false);
+  const [walkSteps, setWalkSteps] = useState(0);
+
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const chunksRef = useRef<Blob[]>([]);
+  const recordTimerRef = useRef<number | null>(null);
+
+  const activeAudio: TtsResult = defense ? defense.judgeAudio : intercept.prosecutorAudio;
+  const activeSpeech = defense
+    ? defense.judgeDialogue.content
+    : intercept.prosecutorDialogue.content;
+  const activePrism = defense ? defense.prism : intercept.prism;
+
+  // Reset walk steps whenever case or defense changes
+  useEffect(() => {
+    setWalkSteps(0);
+  }, [intercept.caseId, defense?.resolvedAt]);
+
+  const rawImpulsePct = defense
+    ? defense.finalImpulsePercent
+    : Math.min(98, Math.max(12, Math.round(intercept.prism.emotionalImpulseProbability * 100)));
+
+  const walkResetCompleted =
+    defense?.verdictCode === 'WALKOUT_RESET' && walkSteps >= 200;
+
+  const impulsePct = walkResetCompleted ? 21 : rawImpulsePct;
+
+  const isLowCravingUnder30 = impulsePct < 30;
+  const canProceedToPayment = isLowCravingUnder30 || Boolean(defense?.checkoutUnlocked);
+  const payableAmount = defense?.trimmedCart
+    ? defense.trimmedCart.trimmedTotalInr
+    : intercept.cartTotalInr;
+
+  const meterLabel = walkResetCompleted
+    ? 'CRAVING DROPPED'
+    : defense
+    ? defense.verdictSubType.replace(/_/g, ' ')
+    : impulsePct >= 65
+    ? 'HIGH RISK LOCKED'
+    : impulsePct >= 30
+    ? 'UNDER REVIEW'
+    : 'LOW CRAVING (<30%)';
+
+  // 22-second courtroom countdown ring
+  useEffect(() => {
+    setSecondsLeft(intercept.defenseWindowSeconds || 22);
+    const id = window.setInterval(() => {
+      setSecondsLeft((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [intercept.caseId, intercept.defenseWindowSeconds]);
+
+  // Auto-play Bulbul v4 Flash audio on new indictment or verdict
+  useEffect(() => {
+    if (!activeAudio?.audioBase64) return;
+    playBase64Audio(activeAudio.audioBase64, activeAudio.mimeType || 'audio/wav', {
+      onStart: () => setIsSpeaking(true),
+      onEnd: () => setIsSpeaking(false),
+    });
+    return () => {
+      stopJudgeAudio();
+      setIsSpeaking(false);
+    };
+  }, [activeAudio?.requestId, activeAudio?.audioBase64, activeAudio?.mimeType]);
+
+  // Clean up mic stream on unmount
+  useEffect(() => {
+    return () => {
+      if (recordTimerRef.current) window.clearInterval(recordTimerRef.current);
+      mediaStreamRef.current?.getTracks().forEach((t) => t.stop());
+    };
+  }, []);
+
+  const handleReplayAudio = () => {
+    if (!activeAudio?.audioBase64) return;
+    playBase64Audio(activeAudio.audioBase64, activeAudio.mimeType || 'audio/wav', {
+      onStart: () => setIsSpeaking(true),
+      onEnd: () => setIsSpeaking(false),
+    });
+  };
+
+  const handleCompleteNow = () => {
+    stopJudgeAudio();
+    setIsSpeaking(false);
+    onCompletePayment(payableAmount);
+  };
+
+  const startVoiceRecording = async () => {
+    setMicError(null);
+    stopJudgeAudio();
+    setIsSpeaking(false);
+
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      setMicError('Browser microphone is unavailable here. Use text or quick chips below.');
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      mediaStreamRef.current = stream;
+
+      const preferredTypes = [
+        'audio/webm;codecs=opus',
+        'audio/webm',
+        'audio/ogg;codecs=opus',
+        'audio/mp4',
+      ];
+      const chosenMime = preferredTypes.find((type) => MediaRecorder.isTypeSupported(type));
+      const recorder = chosenMime
+        ? new MediaRecorder(stream, { mimeType: chosenMime })
+        : new MediaRecorder(stream);
+
+      chunksRef.current = [];
+      recorder.ondataavailable = (event) => {
+        if (event.data && event.data.size > 0) {
+          chunksRef.current.push(event.data);
+        }
+      };
+
+      recorder.onstop = () => {
+        if (recordTimerRef.current) {
+          window.clearInterval(recordTimerRef.current);
+          recordTimerRef.current = null;
+        }
+        stream.getTracks().forEach((t) => t.stop());
+        mediaStreamRef.current = null;
+        setIsRecording(false);
+
+        const mime = recorder.mimeType || 'audio/webm';
+        const ext = mime.includes('ogg') ? 'ogg' : mime.includes('mp4') ? 'm4a' : 'webm';
+        const blob = new Blob(chunksRef.current, { type: mime });
+        if (blob.size > 0) {
+          void onSubmitVoiceDefense(blob, `defense.${ext}`);
+        } else {
+          setMicError('Recording was empty—speak for at least 1 second and try again.');
+        }
+      };
+
+      mediaRecorderRef.current = recorder;
+      recorder.start();
+      setIsRecording(true);
+      setRecordSeconds(0);
+      recordTimerRef.current = window.setInterval(() => {
+        setRecordSeconds((s) => s + 1);
+      }, 1000);
+    } catch {
+      setMicError('Microphone permission denied. Allow mic access or type/tap a defense below.');
+    }
+  };
+
+  const stopVoiceRecording = () => {
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      mediaRecorderRef.current.stop();
+    }
+  };
+
+  const handleTextFormSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = typedExcuse.trim();
+    if (!cleaned || isSubmitting) return;
+    setTypedExcuse('');
+    void onSubmitTextDefense(cleaned, false);
+  };
+
+  // SVG countdown ring geometry
+  const ringRadius = 17;
+  const ringCircumference = 2 * Math.PI * ringRadius;
+  const ringRatio = secondsLeft / (intercept.defenseWindowSeconds || 22);
+  const ringDashOffset = ringCircumference * (1 - Math.max(0, Math.min(1, ringRatio)));
+
+  const meterColor =
+    impulsePct < 30
+      ? {
+          text: 'text-emerald-700',
+          bar: 'bg-emerald-500',
+          cardBorder: 'border-emerald-300 bg-emerald-50/50',
+        }
+      : impulsePct <= 65
+      ? {
+          text: 'text-amber-700',
+          bar: 'bg-amber-500',
+          cardBorder: 'border-amber-200 bg-white',
+        }
+      : {
+          text: 'text-rose-700',
+          bar: 'bg-rose-500',
+          cardBorder: 'border-rose-200 bg-white',
+        };
+
+  const passesLeft =
+    guardrail?.weeklyCheatPassesRemaining ?? intercept.guardrailState.weeklyCheatPassesRemaining;
+  const passLimit =
+    guardrail?.weeklyCheatPassLimit ?? intercept.guardrailState.weeklyCheatPassLimit;
+
+  return (
+    <div className="absolute inset-0 z-20 bg-white/98 backdrop-blur-md flex flex-col animate-sheet-up">
+      {/* Overlay Header with 22s SVG Countdown Ring */}
+      <div className="px-3.5 pt-3 pb-2.5 border-b border-slate-200 bg-slate-50/80 flex items-center justify-between gap-2 shrink-0">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="relative w-10 h-10 flex items-center justify-center shrink-0">
+            <svg className="w-10 h-10 -rotate-90" viewBox="0 0 42 42">
+              <circle
+                cx="21"
+                cy="21"
+                r={ringRadius}
+                fill="none"
+                stroke="#e2e8f0"
+                strokeWidth="3.2"
+              />
+              <circle
+                cx="21"
+                cy="21"
+                r={ringRadius}
+                fill="none"
+                stroke={secondsLeft <= 6 ? '#e11d48' : secondsLeft <= 12 ? '#d97706' : '#4f46e5'}
+                strokeWidth="3.2"
+                strokeLinecap="round"
+                strokeDasharray={ringCircumference}
+                strokeDashoffset={ringDashOffset}
+                className="transition-all duration-700"
+              />
+            </svg>
+            <span className="absolute font-mono font-bold text-[11px] text-slate-800">
+              {secondsLeft}s
+            </span>
+          </div>
+          <div className="min-w-0">
+            <div className="text-xs font-extrabold uppercase tracking-wider text-slate-900 flex items-center gap-1.5">
+              <Gavel className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+              <span className="truncate">ImpulseCourt Trial</span>
+            </div>
+            <div className="text-[11px] text-slate-500 truncate">
+              {intercept.appName} • ₹{payableAmount} • {intercept.caseId}
+            </div>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => {
+            stopJudgeAudio();
+            onClose();
+          }}
+          aria-label="Close courtroom overlay"
+          className="p-1.5 rounded-lg border border-slate-200 bg-white text-slate-500 hover:text-slate-800 hover:bg-slate-100 transition cursor-pointer"
+        >
+          <X className="w-4 h-4" />
+        </button>
+      </div>
+
+      {/* Scrollable Middle Area: Prism Meter + Direct <30% Pay Button + Bulbul Voice Bubble + Verdict */}
+      <div className="flex-1 overflow-y-auto phone-scroll p-3 space-y-2.5">
+        {/* Live Sarvam Prism Craving Meter */}
+        <div className={`p-3 rounded-xl border space-y-2 shadow-2xs ${meterColor.cardBorder}`}>
+          <div className="flex items-center justify-between text-[11px] gap-2">
+            <span className="font-bold text-slate-700 truncate">
+              Sarvam Prism Craving Meter{' '}
+              <span className="font-mono font-normal text-slate-500">
+                ({activePrism.latencyMs}ms)
+              </span>
+            </span>
+            <span className={`font-mono font-extrabold text-xs shrink-0 ${meterColor.text}`}>
+              {impulsePct}% {meterLabel}
+            </span>
+          </div>
+          <div className="w-full h-2.5 rounded-full bg-slate-200/80 overflow-hidden">
+            <div
+              className={`h-full transition-all duration-500 ${meterColor.bar}`}
+              style={{ width: `${impulsePct}%` }}
+            />
+          </div>
+          <div className="flex flex-wrap gap-1 pt-0.5 text-[10px] font-mono text-slate-600">
+            <span className="px-1.5 py-0.5 rounded bg-white border border-slate-200">
+              Sleep {intercept.fitbit.sleepHours.toFixed(1)}h
+            </span>
+            <span className="px-1.5 py-0.5 rounded bg-white border border-slate-200">
+              Stress {intercept.fitbit.hrvStressScore}/100
+            </span>
+            <span className="px-1.5 py-0.5 rounded bg-white border border-slate-200">
+              Receipts: {intercept.crossAppEvidence.length}
+            </span>
+          </div>
+
+          {/* DIRECT PAYMENT BUTTON WHENEVER CRAVING METER < 30% OR CHECKOUT UNLOCKED */}
+          {canProceedToPayment && (
+            <div className="pt-1.5">
+              <button
+                type="button"
+                onClick={handleCompleteNow}
+                className="w-full py-2.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs flex items-center justify-between shadow-sm transition cursor-pointer"
+              >
+                <span className="flex items-center gap-1.5">
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  {isLowCravingUnder30
+                    ? `Craving < 30% (${impulsePct}%) — Proceed & Pay ₹${payableAmount}`
+                    : `Checkout Unlocked — Pay ₹${payableAmount} Now`}
+                </span>
+                <ArrowRight className="w-4 h-4 shrink-0" />
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Bulbul v4 Flash Prosecutor Speech Bubble */}
+        <div className="p-3 rounded-xl bg-indigo-50/70 border border-indigo-200 space-y-2">
+          <div className="flex items-center justify-between gap-2 text-[11px]">
+            <span className="font-bold text-indigo-800 truncate">
+              {personaTitle(persona)} • Bulbul v4 ({activeAudio.executionMode})
+            </span>
+            <div className="flex items-center gap-2 shrink-0">
+              {isSpeaking && (
+                <div
+                  className="flex items-center gap-0.5 h-3.5"
+                  aria-label="Playing prosecutor audio"
+                >
+                  <span className="w-0.5 h-3 bg-indigo-600 rounded wave-bar" />
+                  <span
+                    className="w-0.5 h-3.5 bg-indigo-600 rounded wave-bar"
+                    style={{ animationDelay: '0.15s' }}
+                  />
+                  <span
+                    className="w-0.5 h-2.5 bg-indigo-600 rounded wave-bar"
+                    style={{ animationDelay: '0.3s' }}
+                  />
+                  <span
+                    className="w-0.5 h-3.5 bg-indigo-600 rounded wave-bar"
+                    style={{ animationDelay: '0.45s' }}
+                  />
+                </div>
+              )}
+              <button
+                type="button"
+                onClick={handleReplayAudio}
+                className="px-2 py-0.5 rounded-md bg-white hover:bg-indigo-100 border border-indigo-200 text-indigo-700 font-semibold flex items-center gap-1 transition cursor-pointer"
+              >
+                <Volume2 className="w-3 h-3" />
+                Play
+              </button>
+            </div>
+          </div>
+
+          <p className="text-xs leading-relaxed text-slate-800 font-medium">{activeSpeech}</p>
+
+          {defense && (
+            <div className="pt-1.5 border-t border-indigo-200/70 text-[11px] text-slate-600 flex items-center justify-between gap-2">
+              <span className="truncate">
+                <strong className="text-slate-700">
+                  {defense.defenseSource === 'VOICE' ? 'Saaras v4 STT:' : 'Your Defense:'}
+                </strong>{' '}
+                &ldquo;{defense.defenseTranscript}&rdquo;
+              </span>
+              {defense.stt && (
+                <span className="font-mono text-[10px] text-indigo-700 shrink-0">
+                  {defense.stt.latencyMs}ms
+                </span>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Verdict Cards (including interactive 200-step Walk-Out slider) */}
+        {defense && (
+          <VerdictCard
+            defense={defense}
+            initialStress={intercept.fitbit.hrvStressScore}
+            walkSteps={walkSteps}
+            onChangeWalkSteps={setWalkSteps}
+            onCompletePayment={handleCompleteNow}
+            payableAmount={payableAmount}
+          />
+        )}
+
+        {micError && (
+          <div className="p-2 rounded-lg bg-rose-50 border border-rose-200 text-[11px] text-rose-700">
+            {micError}
+          </div>
+        )}
+      </div>
+
+      {/* Bottom Interactive Defense Dock: Mic + Typed Excuse + Quick Chips + Weekly Cheat Pass */}
+      <div className="p-3 border-t border-slate-200 bg-slate-50 space-y-2 shrink-0">
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            disabled={isSubmitting}
+            onClick={isRecording ? stopVoiceRecording : () => void startVoiceRecording()}
+            className={`flex-1 py-2.5 px-3 rounded-xl font-bold text-xs flex items-center justify-center gap-2 transition cursor-pointer disabled:opacity-60 ${
+              isRecording
+                ? 'bg-rose-600 hover:bg-rose-700 text-white animate-mic-ripple'
+                : 'bg-indigo-600 hover:bg-indigo-700 text-white shadow-xs'
+            }`}
+          >
+            {isSubmitting ? (
+              <>
+                <Loader2 className="w-4 h-4 animate-spin" />
+                Running Saaras → Prism → 105B → Bulbul...
+              </>
+            ) : isRecording ? (
+              <>
+                <Square className="w-3.5 h-3.5 fill-current" />
+                Stop &amp; Send Voice ({recordSeconds}s • Saaras v4)
+              </>
+            ) : (
+              <>
+                <Mic className="w-4 h-4" />
+                Argue via Mic (Saaras v4 {languageCode})
+              </>
+            )}
+          </button>
+        </div>
+
+        {/* Typed Hinglish Defense Input */}
+        <form onSubmit={handleTextFormSubmit} className="flex items-center gap-1.5">
+          <input
+            type="text"
+            value={typedExcuse}
+            onChange={(e) => setTypedExcuse(e.target.value)}
+            disabled={isSubmitting || isRecording}
+            placeholder="Or type Hinglish defense (e.g. Fridge khali hai)..."
+            className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg bg-white border border-slate-300 text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-indigo-500"
+          />
+          <button
+            type="submit"
+            disabled={isSubmitting || isRecording || !typedExcuse.trim()}
+            className="p-2 rounded-lg bg-white hover:bg-indigo-600 text-slate-700 hover:text-white border border-slate-300 disabled:opacity-40 transition cursor-pointer"
+            aria-label="Send typed defense"
+          >
+            <Send className="w-3.5 h-3.5" />
+          </button>
+        </form>
+
+        {/* 4 Quick Spoken-Defense Demo Chips */}
+        <div className="grid grid-cols-2 gap-1.5 text-[11px]">
+          {QUICK_DEFENSES.map((chip) => (
+            <button
+              key={chip.label}
+              type="button"
+              disabled={isSubmitting || isRecording}
+              onClick={() => void onSubmitTextDefense(chip.quote, false)}
+              className="p-1.5 rounded-lg border border-slate-200 bg-white hover:border-indigo-400 hover:bg-indigo-50/40 text-left leading-tight transition disabled:opacity-50 cursor-pointer"
+            >
+              <div className="text-[10px] font-bold text-indigo-700">{chip.label}</div>
+              <div className="text-slate-600 truncate mt-0.5">&ldquo;{chip.quote}&rdquo;</div>
+            </button>
+          ))}
+        </div>
+
+        {/* 1/Week Golden Cheat / Party Pass Button */}
+        <button
+          type="button"
+          disabled={isSubmitting || isRecording}
+          onClick={() =>
+            void onSubmitTextDefense('Redeeming my 1/Week Golden Cheat & Party Pass', true)
+          }
+          className={`w-full py-2 px-3 rounded-xl border text-xs font-bold flex items-center justify-between transition disabled:opacity-50 cursor-pointer ${
+            passesLeft > 0
+              ? 'border-amber-300 bg-amber-50 hover:bg-amber-100/80 text-amber-900'
+              : 'border-rose-300 bg-rose-50 hover:bg-rose-100/70 text-rose-800'
+          }`}
+        >
+          <span className="flex items-center gap-1.5">
+            <Ticket className="w-3.5 h-3.5 text-amber-600" />
+            Use Weekly Golden Cheat / Party Pass
+          </span>
+          <span className="font-mono text-[11px]">
+            {passesLeft > 0 ? `${passesLeft}/${passLimit} Left` : `0/${passLimit} Left (Mon)`}
+          </span>
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function VerdictCard({
+  defense,
+  initialStress,
+  walkSteps,
+  onChangeWalkSteps,
+  onCompletePayment,
+  payableAmount,
+}: {
+  defense: DefenseResponse;
+  initialStress: number;
+  walkSteps: number;
+  onChangeWalkSteps: (steps: number) => void;
+  onCompletePayment: () => void;
+  payableAmount: number;
+}) {
+  // Card 1: CRAVING_LOCK
+  if (defense.verdictCode === 'CRAVING_LOCK') {
+    return (
+      <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 space-y-2 text-xs">
+        <div className="flex items-center justify-between gap-2">
+          <div className="font-extrabold text-rose-800 flex items-center gap-1.5">
+            {defense.perjuryDetected ? (
+              <ShieldAlert className="w-4 h-4 text-rose-600 shrink-0" />
+            ) : (
+              <Lock className="w-4 h-4 text-rose-600 shrink-0" />
+            )}
+            <span>{defense.verdictTitle}</span>
+          </div>
+          <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-rose-100 text-rose-800 font-bold shrink-0">
+            {defense.cooldownMinutes}m LOCK
+          </span>
+        </div>
+
+        <p className="text-[11px] text-rose-900/85 leading-relaxed">{defense.verdictSummary}</p>
+
+        <div className="flex flex-wrap gap-1.5 pt-0.5 text-[10px] font-mono">
+          {defense.savedAmountInr > 0 && (
+            <span className="px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-800 border border-emerald-200 font-bold">
+              +₹{defense.savedAmountInr} Saved Jar
+            </span>
+          )}
+          {defense.replaySkepticismPenaltyPct > 0 && (
+            <span className="px-2 py-0.5 rounded-md bg-amber-100 text-amber-900 border border-amber-200">
+              Replay #{defense.excuseReplayCountThisWeek} (+{defense.replaySkepticismPenaltyPct}%)
+            </span>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  // Card 2: WALKOUT_RESET (with interactive 200-step walk simulator from 22nd_impulse_ui_design.html)
+  if (defense.verdictCode === 'WALKOUT_RESET') {
+    const droppedStress = Math.max(28, Math.round(initialStress - (walkSteps / 200) * 34));
+    const walkDone = walkSteps >= 200;
+
+    return (
+      <div className="p-3 rounded-xl bg-sky-50 border border-sky-200 space-y-2 text-xs">
+        <div className="flex items-center justify-between gap-2">
+          <div className="font-extrabold text-sky-900 flex items-center gap-1.5">
+            <Footprints className="w-4 h-4 text-sky-600 shrink-0" />
+            <span>{defense.verdictTitle}</span>
+          </div>
+          <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-sky-100 text-sky-800 font-bold shrink-0">
+            {walkDone ? '21% UNLOCKED' : '200 STEPS'}
+          </span>
+        </div>
+        <p className="text-[11px] text-sky-900/85 leading-relaxed">{defense.verdictSummary}</p>
+
+        {/* Interactive Fitbit Walk Simulator */}
+        <div className="p-2.5 rounded-lg bg-white border border-sky-200 space-y-1.5">
+          <div className="flex justify-between text-[11px] font-mono text-slate-700">
+            <span className="font-bold">
+              {walkDone ? '200 / 200 Steps Done!' : `${walkSteps} / 200 steps`}
+            </span>
+            <span>
+              Stress: {initialStress} → <strong>{droppedStress}</strong>
+            </span>
+          </div>
+          <input
+            type="range"
+            min={0}
+            max={200}
+            step={10}
+            value={walkSteps}
+            aria-label="Simulate 200-step walk reset"
+            onChange={(e) => onChangeWalkSteps(Number(e.target.value))}
+            className="w-full accent-sky-600 cursor-pointer"
+          />
+          <div className="text-[10px] text-slate-500">
+            Drag to simulate walking 200 steps — drops Craving Meter below 30%!
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // Card 3: PLEA_DEAL_TRIM
+  if (defense.verdictCode === 'PLEA_DEAL_TRIM') {
+    return (
+      <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 space-y-2 text-xs">
+        <div className="flex items-center justify-between gap-2">
+          <div className="font-extrabold text-amber-900 flex items-center gap-1.5">
+            <Scissors className="w-4 h-4 text-amber-600 shrink-0" />
+            <span>{defense.verdictTitle}</span>
+          </div>
+          <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 font-bold shrink-0">
+            UNLOCKED {defense.unlockSeconds}s
+          </span>
+        </div>
+        <p className="text-[11px] text-amber-900/85 leading-relaxed">{defense.verdictSummary}</p>
+        {defense.trimmedCart && (
+          <div className="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-white border border-amber-200 text-[11px] font-mono">
+            <span className="text-slate-700">
+              Cart:{' '}
+              <span className="line-through text-slate-400">
+                ₹{defense.trimmedCart.originalTotalInr}
+              </span>{' '}
+              → <strong className="text-emerald-700">₹{defense.trimmedCart.trimmedTotalInr}</strong>
+            </span>
+            <span className="text-emerald-700 font-bold">
+              Saved ₹{defense.trimmedCart.savedInr}
+            </span>
+          </div>
+        )}
+        <button
+          type="button"
+          onClick={onCompletePayment}
+          className="w-full py-2 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs flex items-center justify-center gap-1.5 transition cursor-pointer"
+        >
+          <CheckCircle2 className="w-3.5 h-3.5" />
+          Pay Trimmed Essentials (₹{payableAmount})
+        </button>
+      </div>
+    );
+  }
+
+  // Card 4: CHECKOUT_UNLOCKED (Fact-Check Passed OR Weekly Golden Cheat/Party Pass)
+  const isPass = defense.verdictSubType === 'CHEAT_PASS_REDEEMED';
+  return (
+    <div
+      className={`p-3 rounded-xl border space-y-2 text-xs ${
+        isPass ? 'bg-amber-50 border-amber-300' : 'bg-emerald-50 border-emerald-200'
+      }`}
+    >
+      <div className="flex items-center justify-between gap-2">
+        <div
+          className={`font-extrabold flex items-center gap-1.5 ${
+            isPass ? 'text-amber-900' : 'text-emerald-900'
+          }`}
+        >
+          {isPass ? (
+            <Ticket className="w-4 h-4 text-amber-600 shrink-0" />
+          ) : (
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+          )}
+          <span>{defense.verdictTitle}</span>
+        </div>
+        <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 font-bold shrink-0">
+          {defense.unlockSeconds}s OPEN
+        </span>
+      </div>
+      <p className="text-[11px] text-slate-700 leading-relaxed">{defense.verdictSummary}</p>
+    </div>
+  );
+}

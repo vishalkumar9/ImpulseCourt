@@ -1,6 +1,9 @@
 package com.impulsecourt.service;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.impulsecourt.entity.CourtCase;
+import com.impulsecourt.entity.ExcuseReplayRecord;
 import com.impulsecourt.entity.TelemetryEvent;
 import com.impulsecourt.entity.UserGuardrailState;
 import com.impulsecourt.preset.PresetCatalog;
@@ -9,6 +12,7 @@ import com.impulsecourt.preset.PresetCatalog.CrossAppEvidence;
 import com.impulsecourt.preset.PresetCatalog.FitbitSnapshot;
 import com.impulsecourt.preset.PresetCatalog.ScenarioPreset;
 import com.impulsecourt.repository.CourtCaseRepository;
+import com.impulsecourt.repository.ExcuseReplayRecordRepository;
 import com.impulsecourt.repository.TelemetryEventRepository;
 import com.impulsecourt.repository.UserGuardrailStateRepository;
 import com.impulsecourt.sarvam.SarvamAiClient;
@@ -18,8 +22,13 @@ import com.impulsecourt.sarvam.SarvamModels.TtsResult;
 import org.springframework.stereotype.Service;
 
 import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneOffset;
+import java.time.temporal.ChronoUnit;
+import java.time.temporal.WeekFields;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.UUID;
@@ -44,19 +53,25 @@ public class CourtService {
     private final CourtCaseRepository courtCaseRepository;
     private final TelemetryEventRepository telemetryEventRepository;
     private final UserGuardrailStateRepository guardrailStateRepository;
+    private final ExcuseReplayRecordRepository excuseReplayRecordRepository;
+    private final ObjectMapper objectMapper;
 
     public CourtService(
             PresetCatalog presetCatalog,
             SarvamAiClient sarvamAiClient,
             CourtCaseRepository courtCaseRepository,
             TelemetryEventRepository telemetryEventRepository,
-            UserGuardrailStateRepository guardrailStateRepository
+            UserGuardrailStateRepository guardrailStateRepository,
+            ExcuseReplayRecordRepository excuseReplayRecordRepository,
+            ObjectMapper objectMapper
     ) {
         this.presetCatalog = presetCatalog;
         this.sarvamAiClient = sarvamAiClient;
         this.courtCaseRepository = courtCaseRepository;
         this.telemetryEventRepository = telemetryEventRepository;
         this.guardrailStateRepository = guardrailStateRepository;
+        this.excuseReplayRecordRepository = excuseReplayRecordRepository;
+        this.objectMapper = objectMapper;
     }
 
     public record InterceptRequest(
@@ -69,8 +84,42 @@ public class CourtService {
             Integer hrvStressScore,
             Integer stepsToday,
             List<CartItem> customItems,
+            List<CrossAppEvidence> customEvidence,
             String languageCode,
-            String speaker
+            String speaker,
+            String persona
+    ) {
+        public InterceptRequest(
+                String presetId,
+                String appName,
+                String merchantName,
+                String checkoutTimeLabel,
+                Integer cartTotalInr,
+                Double sleepHours,
+                Integer hrvStressScore,
+                Integer stepsToday,
+                List<CartItem> customItems,
+                String languageCode,
+                String speaker,
+                String persona
+        ) {
+            this(presetId, appName, merchantName, checkoutTimeLabel, cartTotalInr, sleepHours,
+                    hrvStressScore, stepsToday, customItems, null, languageCode, speaker, persona);
+        }
+    }
+
+    public record InterceptCaseContext(
+            String presetId,
+            String appName,
+            String merchantName,
+            String checkoutTimeLabel,
+            int cartTotalInr,
+            int healthierLocalAlternativeInr,
+            String suggestedAlternativeLabel,
+            boolean cheatPassEligible,
+            List<CartItem> items,
+            FitbitSnapshot fitbit,
+            List<CrossAppEvidence> crossAppEvidence
     ) {}
 
     public record GuardrailSummary(
@@ -78,7 +127,10 @@ public class CourtService {
             int weeklyCheatPassesRemaining,
             int weeklyCheatPassLimit,
             int totalSavedInr,
-            int walkoutStreakCount
+            int walkoutStreakCount,
+            int impulsesBeatenCount,
+            String cheatPassWeekKey,
+            Map<String, Long> weeklyExcuseCounts
     ) {}
 
     public record InterceptResponse(
@@ -116,10 +168,11 @@ public class CourtService {
         long pipelineStart = System.nanoTime();
         InterceptRequest effectiveRequest = request != null
                 ? request
-                : new InterceptRequest(null, null, null, null, null, null, null, null, null, null, null);
+                : new InterceptRequest(null, null, null, null, null, null, null, null, null, null, null, null);
 
         ScenarioPreset preset = resolvePreset(effectiveRequest.presetId());
         boolean hasOverrides = hasCustomOverrides(effectiveRequest);
+        String persona = normalizePersona(effectiveRequest.persona());
 
         String appName = firstNonBlank(effectiveRequest.appName(), preset.appName());
         String merchantName = firstNonBlank(effectiveRequest.merchantName(), preset.merchantName());
@@ -127,6 +180,9 @@ public class CourtService {
         List<CartItem> items = (effectiveRequest.customItems() != null && !effectiveRequest.customItems().isEmpty())
                 ? effectiveRequest.customItems()
                 : preset.items();
+        List<CrossAppEvidence> evidence = effectiveRequest.customEvidence() != null
+                ? effectiveRequest.customEvidence()
+                : preset.crossAppEvidence();
         int cartTotal = (effectiveRequest.cartTotalInr() != null && effectiveRequest.cartTotalInr() > 0)
                 ? effectiveRequest.cartTotalInr()
                 : preset.totalInr();
@@ -140,21 +196,31 @@ public class CourtService {
         );
 
         String caseId = "CASE-" + UUID.randomUUID().toString().substring(0, 8).toUpperCase();
-        String stateContext = buildCaseStateContext(preset.id(), appName, merchantName, checkoutTime, cartTotal, items, fitbit, preset.crossAppEvidence());
+        String stateContext = buildCaseStateContext(
+                hasOverrides ? "custom-scenario" : preset.id(),
+                appName,
+                merchantName,
+                checkoutTime,
+                cartTotal,
+                items,
+                fitbit,
+                evidence
+        );
 
         // 1. Sarvam Prism — System-1 probability evaluation
         PrismResult prism = sarvamAiClient.evaluateImpulseState(caseId, stateContext, clientIp);
 
         // 2. Sarvam 105B Conversations — Hinglish courtroom indictment
-        String userPrompt = "Intercepted checkout context:\n" + stateContext
+        String userPrompt = "Active Persona: " + describePersona(persona) + "\n"
+                + "Intercepted checkout context:\n" + stateContext
                 + "\nSarvam Prism verdict signal: category=" + prism.impulseCategory()
                 + ", urge_severity=" + prism.urgeSeverityScore() + "/4"
                 + ", emotional_impulse_prob=" + prism.emotionalImpulseProbability()
                 + "\nDeliver the opening prosecutor challenge now.";
 
-        String fallbackOpening = hasOverrides
-                ? buildDynamicFallbackOpening(appName, checkoutTime, cartTotal, fitbit, items)
-                : preset.defaultProsecutorOpening();
+        String fallbackOpening = (!hasOverrides && "didi".equals(persona))
+                ? preset.defaultProsecutorOpening()
+                : buildPersonaFallbackOpening(persona, appName, checkoutTime, cartTotal, fitbit, items, preset);
 
         ChatResult dialogue = sarvamAiClient.generateJudgeDialogue(
                 caseId,
@@ -167,7 +233,7 @@ public class CourtService {
         // 3. Bulbul v4 Flash — Synthesize prosecutor opening voice (Credit Shield cached for unmodified presets)
         String cacheKey = hasOverrides
                 ? null
-                : "opening:" + preset.id() + ":" + firstNonBlank(effectiveRequest.languageCode(), "hi-IN")
+                : "opening:" + preset.id() + ":" + persona + ":" + firstNonBlank(effectiveRequest.languageCode(), "hi-IN")
                 + ":" + firstNonBlank(effectiveRequest.speaker(), "default");
 
         TtsResult audio = sarvamAiClient.synthesizeJudgeVoice(
@@ -180,7 +246,7 @@ public class CourtService {
         );
 
         Instant now = Instant.now();
-        courtCaseRepository.save(new CourtCase(
+        CourtCase courtCase = new CourtCase(
                 caseId,
                 preset.id(),
                 appName,
@@ -192,9 +258,23 @@ public class CourtService {
                 prism.emotionalImpulseProbability(),
                 dialogue.content(),
                 now
-        ));
+        );
+        courtCase.setCaseContextJson(serializeContext(new InterceptCaseContext(
+                preset.id(),
+                appName,
+                merchantName,
+                checkoutTime,
+                cartTotal,
+                preset.healthierLocalAlternativeInr(),
+                preset.suggestedAlternativeLabel(),
+                preset.cheatPassEligible(),
+                items,
+                fitbit,
+                evidence
+        )));
+        courtCaseRepository.save(courtCase);
 
-        UserGuardrailState guardrail = getOrInitializeGuardrailState();
+        GuardrailSummary guardrailSummary = toGuardrailSummary(getOrInitializeGuardrailState());
         long totalLatencyMs = Math.max(1L, (System.nanoTime() - pipelineStart) / 1_000_000L);
 
         return new InterceptResponse(
@@ -211,14 +291,8 @@ public class CourtService {
                 preset.cheatPassEligible(),
                 items,
                 fitbit,
-                preset.crossAppEvidence(),
-                new GuardrailSummary(
-                        guardrail.getUserId(),
-                        guardrail.getWeeklyCheatPassesRemaining(),
-                        guardrail.getWeeklyCheatPassLimit(),
-                        guardrail.getTotalSavedInr(),
-                        guardrail.getWalkoutStreakCount()
-                ),
+                evidence,
+                guardrailSummary,
                 prism,
                 dialogue,
                 audio,
@@ -232,10 +306,50 @@ public class CourtService {
     }
 
     public UserGuardrailState getOrInitializeGuardrailState() {
-        return guardrailStateRepository.findById(DEFAULT_USER_ID)
-                .orElseGet(() -> guardrailStateRepository.save(
-                        new UserGuardrailState(DEFAULT_USER_ID, 1, 1, 0, 0, Instant.now())
+        String currentWeekKey = currentIsoWeekKey();
+        UserGuardrailState state = guardrailStateRepository.findById(DEFAULT_USER_ID)
+                .orElseGet(() -> {
+                    UserGuardrailState created = new UserGuardrailState(DEFAULT_USER_ID, 1, 1, 0, 0, Instant.now());
+                    created.setCheatPassWeekKey(currentWeekKey);
+                    return guardrailStateRepository.save(created);
+                });
+
+        // Automatic Monday weekly reset for the 1/Week Golden Cheat/Party Pass
+        if (state.getCheatPassWeekKey() == null || !currentWeekKey.equals(state.getCheatPassWeekKey())) {
+            state.setCheatPassWeekKey(currentWeekKey);
+            if (state.getWeeklyCheatPassLimit() <= 0) {
+                state.setWeeklyCheatPassLimit(1);
+            }
+            if (state.getWeeklyCheatPassesRemaining() < state.getWeeklyCheatPassLimit()) {
+                state.setWeeklyCheatPassesRemaining(state.getWeeklyCheatPassLimit());
+            }
+            state.setUpdatedAt(Instant.now());
+            state = guardrailStateRepository.save(state);
+        }
+        return state;
+    }
+
+    public GuardrailSummary toGuardrailSummary(UserGuardrailState guardrail) {
+        Instant sevenDaysAgo = Instant.now().minus(7, ChronoUnit.DAYS);
+        List<ExcuseReplayRecord> recentExcuses = excuseReplayRecordRepository
+                .findByUserIdAndCreatedAtAfterOrderByCreatedAtDesc(guardrail.getUserId(), sevenDaysAgo);
+        Map<String, Long> excuseCounts = recentExcuses.stream()
+                .collect(Collectors.groupingBy(
+                        ExcuseReplayRecord::getExcuseType,
+                        LinkedHashMap::new,
+                        Collectors.counting()
                 ));
+
+        return new GuardrailSummary(
+                guardrail.getUserId(),
+                guardrail.getWeeklyCheatPassesRemaining(),
+                guardrail.getWeeklyCheatPassLimit(),
+                guardrail.getTotalSavedInr(),
+                guardrail.getWalkoutStreakCount(),
+                guardrail.getImpulsesBeatenCount(),
+                guardrail.getCheatPassWeekKey(),
+                excuseCounts
+        );
     }
 
     public TelemetrySummary getTelemetrySummary() {
@@ -254,26 +368,35 @@ public class CourtService {
         return new TelemetrySummary(recent.size(), byProduct, byMode, avgLatency, recent);
     }
 
-    private ScenarioPreset resolvePreset(String presetId) {
-        if (presetId == null || presetId.isBlank()) {
-            return presetCatalog.getDefaultPreset();
+    public static String currentIsoWeekKey() {
+        LocalDate today = LocalDate.now(ZoneOffset.UTC);
+        WeekFields wf = WeekFields.ISO;
+        return String.format("%d-W%02d", today.get(wf.weekBasedYear()), today.get(wf.weekOfWeekBasedYear()));
+    }
+
+    public static String normalizePersona(String rawPersona) {
+        if (rawPersona == null || rawPersona.isBlank()) {
+            return "didi";
         }
-        return presetCatalog.findById(presetId)
-                .orElseThrow(() -> new NoSuchElementException("Unknown scenario preset: " + presetId));
+        String p = rawPersona.trim().toLowerCase(Locale.ROOT);
+        if (p.contains("dadaji") || p.contains("mom") || p.contains("strict")) {
+            return "dadaji";
+        }
+        if (p.contains("coach") || p.contains("walk")) {
+            return "coach";
+        }
+        return "didi";
     }
 
-    private static boolean hasCustomOverrides(InterceptRequest req) {
-        return (req.appName() != null && !req.appName().isBlank())
-                || (req.merchantName() != null && !req.merchantName().isBlank())
-                || (req.checkoutTimeLabel() != null && !req.checkoutTimeLabel().isBlank())
-                || req.cartTotalInr() != null
-                || req.sleepHours() != null
-                || req.hrvStressScore() != null
-                || req.stepsToday() != null
-                || (req.customItems() != null && !req.customItems().isEmpty());
+    public static String describePersona(String persona) {
+        return switch (normalizePersona(persona)) {
+            case "dadaji" -> "Strict Indian Dadaji / Mom — blunt, witty, zero tolerance for wasted delivery fees and midnight junk";
+            case "coach" -> "Empathetic Walk-Out Coach — warm, practical, science-backed focus on sleep, HRV stress, and fresh-air resets";
+            default -> "Forensic CA Didi — sharp Hinglish auditor who quotes exact rupees, surge fees, and cross-app receipts";
+        };
     }
 
-    private static String buildCaseStateContext(
+    public static String buildCaseStateContext(
             String presetId,
             String appName,
             String merchantName,
@@ -301,18 +424,60 @@ public class CourtService {
                 + " | cross_app_evidence=[" + evidenceText + "]";
     }
 
-    private static String buildDynamicFallbackOpening(
+    private ScenarioPreset resolvePreset(String presetId) {
+        if (presetId == null || presetId.isBlank()) {
+            return presetCatalog.getDefaultPreset();
+        }
+        return presetCatalog.findById(presetId)
+                .orElseThrow(() -> new NoSuchElementException("Unknown scenario preset: " + presetId));
+    }
+
+    private static boolean hasCustomOverrides(InterceptRequest req) {
+        return (req.appName() != null && !req.appName().isBlank())
+                || (req.merchantName() != null && !req.merchantName().isBlank())
+                || (req.checkoutTimeLabel() != null && !req.checkoutTimeLabel().isBlank())
+                || req.cartTotalInr() != null
+                || req.sleepHours() != null
+                || req.hrvStressScore() != null
+                || req.stepsToday() != null
+                || (req.customItems() != null && !req.customItems().isEmpty())
+                || req.customEvidence() != null;
+    }
+
+    private static String buildPersonaFallbackOpening(
+            String persona,
             String appName,
             String checkoutTime,
             int cartTotal,
             FitbitSnapshot fitbit,
-            List<CartItem> items
+            List<CartItem> items,
+            ScenarioPreset preset
     ) {
         String firstItem = items.isEmpty() ? "cart" : items.get(0).name();
-        return String.format(
-                "Order, order! %s pe %s baje ₹%d ka %s checkout? Fitbit stress %d/100 hai aur sleep sirf %.1fh—22 seconds hain, apna case prove karo!",
-                appName, checkoutTime, cartTotal, firstItem, fitbit.hrvStressScore(), fitbit.sleepHours()
-        );
+        return switch (persona) {
+            case "dadaji" -> String.format(
+                    "%s baje %s se ₹%d ka %s?! Fitbit pe sirf %.1fh neend aur stress %d/100 dikh raha hai—ghar ka fridge check kiya ya seedha paisa phoonkna hai? 22 seconds mein jawab do!",
+                    checkoutTime, appName, cartTotal, firstItem, fitbit.sleepHours(), fitbit.hrvStressScore()
+            );
+            case "coach" -> String.format(
+                    "Pause for 22 seconds—your Fitbit shows %.1fh sleep and %d/100 HRV stress while checking out ₹%d on %s (%s). Tell me out loud: is this genuine hunger or fatigue?",
+                    fitbit.sleepHours(), fitbit.hrvStressScore(), cartTotal, appName, firstItem
+            );
+            default -> preset != null && items.equals(preset.items()) && cartTotal == preset.totalInr()
+                    ? preset.defaultProsecutorOpening()
+                    : String.format(
+                    "Order, order! %s pe %s baje ₹%d ka %s checkout? Fitbit stress %d/100 hai aur sleep sirf %.1fh—22 seconds hain, apna case prove karo!",
+                    appName, checkoutTime, cartTotal, firstItem, fitbit.hrvStressScore(), fitbit.sleepHours()
+            );
+        };
+    }
+
+    private String serializeContext(InterceptCaseContext context) {
+        try {
+            return objectMapper.writeValueAsString(context);
+        } catch (JsonProcessingException ex) {
+            return null;
+        }
     }
 
     private static String firstNonBlank(String candidate, String fallback) {

@@ -35,3 +35,6 @@ backend/src/test/
 .settings/
 .DS_Store
 Thumbs.db
+
+# docs 
+/docs
