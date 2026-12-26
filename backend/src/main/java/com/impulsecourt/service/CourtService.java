@@ -173,6 +173,7 @@ public class CourtService {
         ScenarioPreset preset = resolvePreset(effectiveRequest.presetId());
         boolean hasOverrides = hasCustomOverrides(effectiveRequest);
         String persona = normalizePersona(effectiveRequest.persona());
+        String languageCode = normalizeLanguageCode(effectiveRequest.languageCode());
 
         String appName = firstNonBlank(effectiveRequest.appName(), preset.appName());
         String merchantName = firstNonBlank(effectiveRequest.merchantName(), preset.merchantName());
@@ -210,21 +211,22 @@ public class CourtService {
         // 1. Sarvam Prism — System-1 probability evaluation
         PrismResult prism = sarvamAiClient.evaluateImpulseState(caseId, stateContext, clientIp);
 
-        // 2. Sarvam 105B Conversations — Hinglish courtroom indictment
+        // 2. Sarvam 105B Conversations — Multilingual courtroom indictment (Hinglish / Maithili / Marathi)
         String userPrompt = "Active Persona: " + describePersona(persona) + "\n"
+                + "Target Output Language: " + describeLanguage(languageCode) + "\n"
                 + "Intercepted checkout context:\n" + stateContext
                 + "\nSarvam Prism verdict signal: category=" + prism.impulseCategory()
                 + ", urge_severity=" + prism.urgeSeverityScore() + "/4"
                 + ", emotional_impulse_prob=" + prism.emotionalImpulseProbability()
-                + "\nDeliver the opening prosecutor challenge now.";
+                + "\nDeliver the opening prosecutor challenge now in the target output language.";
 
-        String fallbackOpening = (!hasOverrides && "didi".equals(persona))
+        String fallbackOpening = (!hasOverrides && "didi".equals(persona) && "hi-IN".equals(languageCode))
                 ? preset.defaultProsecutorOpening()
-                : buildPersonaFallbackOpening(persona, appName, checkoutTime, cartTotal, fitbit, items, preset);
+                : buildPersonaFallbackOpening(persona, languageCode, appName, checkoutTime, cartTotal, fitbit, items, preset);
 
         ChatResult dialogue = sarvamAiClient.generateJudgeDialogue(
                 caseId,
-                PROSECUTOR_SYSTEM_PROMPT,
+                buildProsecutorSystemPrompt(languageCode),
                 userPrompt,
                 fallbackOpening,
                 clientIp
@@ -233,13 +235,13 @@ public class CourtService {
         // 3. Bulbul v4 Flash — Synthesize prosecutor opening voice (Credit Shield cached for unmodified presets)
         String cacheKey = hasOverrides
                 ? null
-                : "opening:" + preset.id() + ":" + persona + ":" + firstNonBlank(effectiveRequest.languageCode(), "hi-IN")
+                : "opening:" + preset.id() + ":" + persona + ":" + languageCode
                 + ":" + firstNonBlank(effectiveRequest.speaker(), "default");
 
         TtsResult audio = sarvamAiClient.synthesizeJudgeVoice(
                 caseId,
                 dialogue.content(),
-                effectiveRequest.languageCode(),
+                languageCode,
                 effectiveRequest.speaker(),
                 cacheKey,
                 clientIp
@@ -444,8 +446,58 @@ public class CourtService {
                 || req.customEvidence() != null;
     }
 
+    public static String normalizeLanguageCode(String rawLanguageCode) {
+        if (rawLanguageCode == null || rawLanguageCode.isBlank()) {
+            return "hi-IN";
+        }
+        String trimmed = rawLanguageCode.trim();
+        return switch (trimmed.toLowerCase(Locale.ROOT)) {
+            case "mr-in", "mr", "marathi" -> "mr-IN";
+            case "mai-in", "mai", "maithili" -> "mai-IN";
+            case "en-in", "en", "english" -> "en-IN";
+            default -> "hi-IN";
+        };
+    }
+
+    public static String describeLanguage(String languageCode) {
+        return switch (normalizeLanguageCode(languageCode)) {
+            case "mr-IN" -> "Marathi (mr-IN) in natural conversational Devanagari script (code-mixed with common English words like Swiggy, Fitbit, stress, seconds)";
+            case "mai-IN" -> "Maithili (mai-IN) in authentic conversational Devanagari script (using genuine Maithili grammar like अहाँक, टकाक, अछि, नै, कोना, बताउ, code-mixed with app names like Swiggy, Fitbit, stress)";
+            case "en-IN" -> "Crisp Indian English (en-IN)";
+            default -> "Punchy Hinglish (hi-IN — natural Indian English + Hindi words in Roman script)";
+        };
+    }
+
+    public static String buildLanguageStyleDirective(String languageCode) {
+        return switch (normalizeLanguageCode(languageCode)) {
+            case "mr-IN" -> """
+                    Respond STRICTLY in natural, sharp, witty conversational Marathi written in Devanagari script
+                    (you may keep app/tech terms like Swiggy, Zomato, Zepto, Fitbit, stress, seconds in English).
+                    Write spoken currency/time cleanly in Marathi (e.g. '615 रुपये', '4.8 तास', '22 सेकंद') so text-to-speech pronounces it naturally.
+                    """;
+            case "mai-IN" -> """
+                    Respond STRICTLY in authentic, witty conversational Maithili written in Devanagari script
+                    (use genuine Maithili words & verbs such as अहाँक, टकाक, अछि, नै, कोना, बताउ, मंगबैत; keep app/tech names like Swiggy, Zomato, Zepto, Fitbit, stress in English).
+                    Write spoken currency/time cleanly in Maithili (e.g. '615 टका', '4.8 घंटा', '22 सेकंड') so text-to-speech pronounces it naturally.
+                    """;
+            case "en-IN" -> """
+                    Respond STRICTLY in crisp, witty Indian English.
+                    Write spoken currency/time cleanly (e.g. '615 rupees', '4.8 hours', '22 seconds') so text-to-speech pronounces it naturally.
+                    """;
+            default -> """
+                    Respond in punchy Hinglish (natural Indian English + Hindi words in Roman script).
+                    Write spoken currency/time cleanly (e.g. '615 rupaye', '4.8 ghante', '22 seconds') so text-to-speech pronounces it naturally.
+                    """;
+        };
+    }
+
+    private static String buildProsecutorSystemPrompt(String languageCode) {
+        return PROSECUTOR_SYSTEM_PROMPT + "\nLANGUAGE REQUIREMENT:\n" + buildLanguageStyleDirective(languageCode);
+    }
+
     private static String buildPersonaFallbackOpening(
             String persona,
+            String languageCode,
             String appName,
             String checkoutTime,
             int cartTotal,
@@ -454,6 +506,19 @@ public class CourtService {
             ScenarioPreset preset
     ) {
         String firstItem = items.isEmpty() ? "cart" : items.get(0).name();
+        String lang = normalizeLanguageCode(languageCode);
+        if ("mr-IN".equals(lang)) {
+            return String.format(
+                    "ऑर्डर, ऑर्डर! %s वाजता %s वर %d रुपयांची %s ऑर्डर? Fitbit वर stress %d/100 आणि झोप फक्त %.1f तास आहे—22 सेकंदांत तुझा बचाव सिद्ध कर!",
+                    checkoutTime, appName, cartTotal, firstItem, fitbit.hrvStressScore(), fitbit.sleepHours()
+            );
+        }
+        if ("mai-IN".equals(lang)) {
+            return String.format(
+                    "ऑर्डर, ऑर्डर! %s बजे %s पर %d टकाक %s ऑर्डर? अहाँक Fitbit पर stress %d/100 आ नींद मात्र %.1f घंटा अछि—22 सेकंड मे अपन पक्ष साबित करू!",
+                    checkoutTime, appName, cartTotal, firstItem, fitbit.hrvStressScore(), fitbit.sleepHours()
+            );
+        }
         return switch (persona) {
             case "dadaji" -> String.format(
                     "%s baje %s se ₹%d ka %s?! Fitbit pe sirf %.1fh neend aur stress %d/100 dikh raha hai—ghar ka fridge check kiya ya seedha paisa phoonkna hai? 22 seconds mein jawab do!",

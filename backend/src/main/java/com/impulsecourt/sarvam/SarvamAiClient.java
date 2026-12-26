@@ -14,6 +14,8 @@ import com.impulsecourt.sarvam.SarvamModels.TtsResult;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.core.io.ByteArrayResource;
+import org.springframework.http.HttpEntity;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.stereotype.Service;
@@ -32,6 +34,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -63,6 +66,13 @@ public class SarvamAiClient {
     private static final String BULBUL_TTS_PATH = "/text-to-speech";
 
     private static final String FALLBACK_CHIME_WAV_BASE64 = generateCourtGavelWavBase64();
+
+    // Bulbul v4 Flash natively supports these 11 BCP-47 language codes; Maithili (mai-IN) Devanagari
+    // routes through hi-IN phonology so Maithili speech synthesizes smoothly without 400 errors.
+    private static final Set<String> BULBUL_V4_SUPPORTED_LANGUAGES = Set.of(
+            "hi-IN", "en-IN", "mr-IN", "bn-IN", "gu-IN", "kn-IN",
+            "ml-IN", "od-IN", "pa-IN", "ta-IN", "te-IN"
+    );
 
     private final SarvamProperties properties;
     private final IpRateLimiter rateLimiter;
@@ -128,7 +138,9 @@ public class SarvamAiClient {
                     return effectiveFilename;
                 }
             };
-            multipartBody.add("file", fileResource);
+            HttpHeaders partHeaders = new HttpHeaders();
+            partHeaders.setContentType(resolveAudioMediaType(effectiveFilename));
+            multipartBody.add("file", new HttpEntity<>(fileResource, partHeaders));
             multipartBody.add("model", model);
             multipartBody.add("mode", "codemix");
             multipartBody.add("language_code", (languageCode == null || languageCode.isBlank()) ? "unknown" : languageCode);
@@ -408,9 +420,12 @@ public class SarvamAiClient {
         }
 
         try {
+            String bulbulLanguageCode = resolveBulbulLanguageCode(effectiveLang);
+            String ttsText = normalizeTextForTts(truncate(text, 2400), effectiveLang);
+
             Map<String, Object> payload = new LinkedHashMap<>();
-            payload.put("text", truncate(text, 2400));
-            payload.put("language_code", effectiveLang);
+            payload.put("text", ttsText);
+            payload.put("language_code", bulbulLanguageCode);
             payload.put("model", model);
             payload.put("speaker", effectiveSpeaker);
             payload.put("pace", properties.tts().pace());
@@ -451,8 +466,11 @@ public class SarvamAiClient {
                 openingAudioCache.put(cacheKey, result);
             }
 
+            String langNote = effectiveLang.equals(bulbulLanguageCode)
+                    ? "lang=" + effectiveLang
+                    : "requested=" + effectiveLang + ", ttsLang=" + bulbulLanguageCode;
             recordTelemetry(caseId, "Bulbul v4 Flash", model, BULBUL_TTS_URL, latencyMs,
-                    ExecutionMode.LIVE, true, "speaker=" + effectiveSpeaker + ", lang=" + effectiveLang);
+                    ExecutionMode.LIVE, true, "speaker=" + effectiveSpeaker + ", " + langNote);
             return result;
         } catch (Exception ex) {
             long latencyMs = elapsedMs(startNanos);
@@ -534,7 +552,11 @@ public class SarvamAiClient {
                 ? "hi-IN"
                 : languageCode;
         int byteLen = audioBytes == null ? 0 : audioBytes.length;
-        String transcript = "Yaar fridge bilkul khaali hai aur bahut stressful din tha, bas simple dinner mangwa raha hoon.";
+        String transcript = switch (lang) {
+            case "mr-IN" -> "घरी फ्रिज अगदी रिकामा आहे आणि आज खूप stress होता, फक्त साधं dinner मागवतोय.";
+            case "mai-IN" -> "घर मे फ्रिज एकदम खाली अछि आ आज बहुत stress छल, बस साधारण dinner मंगबा रहल छी।";
+            default -> "Yaar fridge bilkul khaali hai aur bahut stressful din tha, bas simple dinner mangwa raha hoon.";
+        };
         return new SttResult(
                 transcript,
                 lang,
@@ -545,6 +567,48 @@ public class SarvamAiClient {
                 SAARAS_STT_URL,
                 "fallback-stt-" + byteLen + "-" + UUID.randomUUID().toString().substring(0, 6)
         );
+    }
+
+    public static String resolveBulbulLanguageCode(String requestedLanguageCode) {
+        if (requestedLanguageCode == null || requestedLanguageCode.isBlank()) {
+            return "hi-IN";
+        }
+        String trimmed = requestedLanguageCode.trim();
+        if (BULBUL_V4_SUPPORTED_LANGUAGES.contains(trimmed)) {
+            return trimmed;
+        }
+        // Maithili (mai-IN) uses Devanagari script and synthesizes naturally via hi-IN phonology
+        return "hi-IN";
+    }
+
+    private static String normalizeTextForTts(String text, String languageCode) {
+        if (text == null || text.isBlank()) {
+            return "";
+        }
+        String currencyWord = switch (languageCode == null ? "hi-IN" : languageCode.trim()) {
+            case "mr-IN" -> "रुपये ";
+            case "mai-IN" -> "टका ";
+            case "en-IN" -> "rupees ";
+            default -> "rupaye ";
+        };
+        return text.replace("₹", currencyWord).replace("—", ", ").trim();
+    }
+
+    private static MediaType resolveAudioMediaType(String filename) {
+        String lower = filename == null ? "" : filename.toLowerCase(Locale.ROOT);
+        if (lower.endsWith(".wav")) {
+            return MediaType.parseMediaType("audio/wav");
+        }
+        if (lower.endsWith(".ogg") || lower.endsWith(".opus")) {
+            return MediaType.parseMediaType("audio/ogg");
+        }
+        if (lower.endsWith(".m4a") || lower.endsWith(".mp4")) {
+            return MediaType.parseMediaType("audio/mp4");
+        }
+        if (lower.endsWith(".mp3")) {
+            return MediaType.parseMediaType("audio/mpeg");
+        }
+        return MediaType.parseMediaType("audio/webm");
     }
 
     private PrismResult buildFallbackPrism(String stateContext, long latencyMs, String model) {

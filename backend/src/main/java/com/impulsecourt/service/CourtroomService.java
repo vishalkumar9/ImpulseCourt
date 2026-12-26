@@ -270,6 +270,7 @@ public class CourtroomService {
                 .orElseThrow(() -> new NoSuchElementException("Court case not found: " + caseId));
         InterceptCaseContext ctx = resolveCaseContext(courtCase);
         String persona = CourtService.normalizePersona(rawPersona);
+        String effectiveLanguageCode = CourtService.normalizeLanguageCode(languageCode);
 
         // Classify spoken/typed excuse intent
         String excuseType = classifyExcuseType(transcript, explicitCheatPass);
@@ -660,8 +661,9 @@ public class CourtroomService {
 
         PrismResult prism = sarvamAiClient.evaluateImpulseState(caseId, defenseStateContext, clientIp);
 
-        // 3. Sarvam 105B Conversations — Generate Judge's final Hinglish ruling
+        // 3. Sarvam 105B Conversations — Generate Judge's final multilingual ruling
         String userPrompt = "Active Persona: " + CourtService.describePersona(persona) + "\n"
+                + "Target Output Language: " + CourtService.describeLanguage(effectiveLanguageCode) + "\n"
                 + "User Defense (" + defenseSource + "): \"" + transcript + "\"\n"
                 + "Hard Verdict: " + verdictCode + " (" + verdictSubType + ") — " + verdictTitle + "\n"
                 + "Perjury Detected: " + perjuryDetected + (perjuryHeadline != null ? " (" + perjuryHeadline + ")" : "") + "\n"
@@ -669,16 +671,16 @@ public class CourtroomService {
                 + "Weekly Cheat Passes Left: " + guardrail.getWeeklyCheatPassesRemaining() + "/" + guardrail.getWeeklyCheatPassLimit() + "\n"
                 + "Cart Context: " + ctx.appName() + " ₹" + ctx.cartTotalInr() + ", Fitbit Stress=" + ctx.fitbit().hrvStressScore()
                 + ", Sleep=" + ctx.fitbit().sleepHours() + "h\n"
-                + "Deliver the final Judge ruling in character now.";
+                + "Deliver the final Judge ruling in character and strictly in the target output language now.";
 
         String fallbackVerdictLine = buildPersonaFallbackVerdict(
-                persona, verdictSubType, ctx, indulgenceItems, recentGroceries48h, sameDayMeals,
+                persona, effectiveLanguageCode, verdictSubType, ctx, indulgenceItems, recentGroceries48h, sameDayMeals,
                 replayCountThisWeek, savedAmountInr, potentialWalkoutSavingsInr, guardrail
         );
 
         ChatResult judgeDialogue = sarvamAiClient.generateJudgeDialogue(
                 caseId,
-                VERDICT_SYSTEM_PROMPT,
+                buildVerdictSystemPrompt(effectiveLanguageCode),
                 userPrompt,
                 fallbackVerdictLine,
                 clientIp
@@ -688,7 +690,7 @@ public class CourtroomService {
         TtsResult judgeAudio = sarvamAiClient.synthesizeJudgeVoice(
                 caseId,
                 judgeDialogue.content(),
-                languageCode,
+                effectiveLanguageCode,
                 speaker,
                 null,
                 clientIp
@@ -964,28 +966,37 @@ public class CourtroomService {
         }
         String text = transcript == null ? "" : transcript.toLowerCase(Locale.ROOT);
         if (containsAny(text, "cheat pass", "party pass", "golden pass", "use pass", "burn pass",
-                "watch party", "friends party", "with friends", "celebration", "birthday", "party hai")) {
+                "watch party", "friends party", "with friends", "celebration", "birthday", "party hai",
+                "चीट पास", "पार्टी", "मित्रांसोबत", "मित्र", "दोस्त", "वाढदिवस", "बर्थडे", "सेलिब्रेशन")) {
             return "CHEAT_PASS";
         }
         if (containsAny(text, "trim", "hata", "remove", "drop dessert", "drop junk", "under 240",
-                "keep essential", "sirf milk", "only milk", "plea deal", "only essential", "junk hata", "dessert hata")) {
+                "keep essential", "sirf milk", "only milk", "plea deal", "only essential", "junk hata", "dessert hata",
+                "ट्रिम", "हटा", "काढ", "काढा", "काढून", "हटाउ", "डेझर्ट", "डेजर्ट", "जंक", "फक्त दूध", "सिर्फ दूध")) {
             return "TRIM_PLEA";
         }
         if (containsAny(text, "coupon", "discount", "off ", "₹100 off", "100 off", "offer",
-                "flash sale", "free delivery", "deal mil", "cashback")) {
+                "flash sale", "free delivery", "deal mil", "cashback",
+                "कूपन", "डिस्काउंट", "ऑफर", "सूट", "फ्री डिलीवरी", "कैशबैक", "कॅशबॅक", "सेल")) {
             return "COUPON_FOMO";
         }
         // Factual "empty fridge / simple dinner" claims MUST always be perjury-checked
         // even if the user also mentions stress in the same sentence.
         if (containsAny(text, "fridge", "khali", "khaali", "empty", "simple dinner", "basic meal",
-                "survival", "kuch nahi", "ghar pe", "thali", "dal", "roti", "genuine")) {
+                "survival", "kuch nahi", "ghar pe", "thali", "dal", "roti", "genuine",
+                "rikama", "rikaama", "ghari", "sadha", "saadha", "jevan",
+                "फ्रिज", "खाली", "ख़ाली", "रिकामा", "रिकामं", "रिकामे", "घरी", "साधा", "साधं",
+                "जेवण", "थाली", "थाळी", "दाल", "डाळ", "रोटी", "पोळी", "सिंपल", "साधारण",
+                "किछु नहि", "किछु नै", "कुछ नहीं")) {
             return "EMPTY_FRIDGE";
         }
         if (containsAny(text, "stress", "office", "deadline", "thak", "tired", "burnout",
-                "meeting", "headache", "anxiety", "anxious", "tension", "exhausted", "rough day", "work")) {
+                "meeting", "headache", "anxiety", "anxious", "tension", "exhausted", "rough day", "work",
+                "स्ट्रेस", "तणाव", "तनाव", "ऑफिस", "ऑफीस", "डेडलाइन", "थक", "थकलो", "थकले",
+                "थकान", "डोकेदुखी", "सिरदर्द", "मीटिंग", "टेंशन", "टेन्शन")) {
             return "WORK_STRESS";
         }
-        if (containsAny(text, "bhook", "hungry", "dinner")) {
+        if (containsAny(text, "bhook", "bhookh", "bhuk", "hungry", "dinner", "भूक", "भूख", "खाना", "भोजन", "डिनर")) {
             return "EMPTY_FRIDGE";
         }
         return "GENERAL_EXCUSE";
@@ -1042,8 +1053,13 @@ public class CourtroomService {
         return false;
     }
 
+    private static String buildVerdictSystemPrompt(String languageCode) {
+        return VERDICT_SYSTEM_PROMPT + "\nLANGUAGE REQUIREMENT:\n" + CourtService.buildLanguageStyleDirective(languageCode);
+    }
+
     private static String buildPersonaFallbackVerdict(
             String persona,
+            String languageCode,
             String verdictSubType,
             InterceptCaseContext ctx,
             List<CartItem> indulgenceItems,
@@ -1061,6 +1077,42 @@ public class CourtroomService {
                 ? (sameDayMeals.isEmpty() ? "" : sameDayMeals.get(0).sourceApp() + " meal " + sameDayMeals.get(0).timeAgoLabel())
                 : recentGroceries48h.get(0).sourceApp() + " groceries " + recentGroceries48h.get(0).timeAgoLabel();
         String replayNote = replayCountThisWeek > 1 ? " Aur yeh bahana is hafte " + replayCountThisWeek + " baar bol chuke ho!" : "";
+
+        if ("mr-IN".equals(languageCode)) {
+            return switch (verdictSubType) {
+                case "PERJURY_CAUGHT" -> "खोटं पकडलं गेलं! साध्या जेवणाचं कारण देऊन " + dessertHint
+                        + (groceryHint.isBlank() ? "" : " आणि " + groceryHint + " चा पुरावा समोर आहे")
+                        + ". " + ctx.cartTotalInr() + " रुपयांचं cart 45 मिनिटांसाठी LOCK केलं आहे!";
+                case "COUPON_FOMO_LOCK" -> "पकडलं गेलं! कूपनच्या नादात " + ctx.cartTotalInr()
+                        + " रुपये खर्च करणं बचत नाही, FOMO जाळं आहे. 45 मिनिटांसाठी checkout LOCKED!";
+                case "WALKOUT_RESET" -> "ही भूक नाही, ऑफिसचा तणाव आहे (Fitbit stress " + ctx.fitbit().hrvStressScore()
+                        + "/100). 200 पावलं चालून या आणि स्थानिक पर्यायाने " + potentialWalkoutSavingsInr + " रुपये वाचवा!";
+                case "PLEA_DEAL_TRIMMED" -> "Plea deal मंजूर! अतिरिक्त junk काढून टाकलं—थेट " + savedAmountInr
+                        + " रुपये वाचले आणि गरजेच्या वस्तूंसाठी checkout 90 सेकंदांसाठी UNLOCKED आहे!";
+                case "CHEAT_PASS_REDEEMED" -> "ठीक आहे—या आठवड्याचा एकमेव Golden Cheat Pass वापरला गेला. "
+                        + ctx.cartTotalInr() + " रुपयांची ऑर्डर बिनधास्त करा, सोमवारपर्यंत दुसरा पास नाही!";
+                case "PASS_DENIED" -> "या आठवड्याचा Golden Cheat Pass आधीच संपला आहे. सोमवारपर्यंत checkout 45 मिनिटे LOCKED!";
+                default -> "तपासणी यशस्वी! " + ctx.cartTotalInr() + " रुपयांचं साधं जेवण 240 रुपयांच्या मर्यादेत आहे. 90 सेकंदांसाठी checkout UNLOCKED!";
+            };
+        }
+
+        if ("mai-IN".equals(languageCode)) {
+            return switch (verdictSubType) {
+                case "PERJURY_CAUGHT" -> "झूठ पकड़ा गेल! साधारण भोजन कहि के " + dessertHint
+                        + (groceryHint.isBlank() ? "" : " आ " + groceryHint + " के रसीद सामने अछि")
+                        + "। " + ctx.cartTotalInr() + " टकाक cart 45 मिनट लेल LOCK कएल गेल!";
+                case "COUPON_FOMO_LOCK" -> "पकड़ा गेल! कूपन के लोभ मे " + ctx.cartTotalInr()
+                        + " टका खर्च करब बचत नै, FOMO जाल अछि। checkout 45 मिनट लेल LOCKED!";
+                case "WALKOUT_RESET" -> "ई भूख नै, ऑफिसक तनाव अछि (Fitbit stress " + ctx.fitbit().hrvStressScore()
+                        + "/100)। 200 कदम टहलि आउ आ " + potentialWalkoutSavingsInr + " टका बचाउ!";
+                case "PLEA_DEAL_TRIMMED" -> "समझौता मंजूर! फालतू junk हटा देल गेल—सीधा " + savedAmountInr
+                        + " टका बचि गेल आ जरूरी सामान लेल checkout 90 सेकंड लेल UNLOCKED अछि!";
+                case "CHEAT_PASS_REDEEMED" -> "ठीक अछि—एहि सप्ताहक एकमात्र Golden Cheat Pass खर्च भेल। "
+                        + ctx.cartTotalInr() + " टकाक ऑर्डर करू, सोम दिन धरि आब दोसर पास नै!";
+                case "PASS_DENIED" -> "एहि सप्ताहक Golden Cheat Pass पहिने खतम भ' चुकल अछि। सोम दिन धरि checkout 45 मिनट LOCKED!";
+                default -> "जाँच सफल भेल! " + ctx.cartTotalInr() + " टकाक साधारण भोजन 240 टकाक सीमा मे अछि। 90 सेकंड लेल checkout UNLOCKED!";
+            };
+        }
 
         return switch (verdictSubType) {
             case "PERJURY_CAUGHT" -> switch (persona) {
