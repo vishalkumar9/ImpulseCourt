@@ -147,21 +147,22 @@ public class PresetCatalog {
 
         register(new ScenarioPreset(
                 "zepto-late-night-snacks",
-                "11:55 PM Impulse Snack Haul",
-                "10-minute quick-commerce dopamine cart loaded with sugar & caffeine",
+                "11:55 PM Free-Delivery Padding Trap",
+                "Needed ₹85 Milk & Eggs, padded ₹370 ice cream, Red Bull & chips just to waive ₹30 delivery",
                 "Zepto",
                 "Zepto Superstore (9 mins)",
                 "11:55 PM",
                 455,
                 35,
                 490,
-                40,
-                "Greek yogurt & fruit from your Zepto haul yesterday (₹0 extra)",
+                85,
+                "Trim junk padding & keep only ₹85 Amul Milk + Farm Eggs (saves ₹370!)",
                 false,
                 List.of(
-                        new CartItem("Belgian Dark Chocolate Ice Cream Tub", 1, 265, "indulgence-dessert"),
-                        new CartItem("Red Bull Energy Drink (250ml)", 1, 125, "midnight-caffeine"),
-                        new CartItem("Classic Salted Potato Chips (Party Pack)", 1, 65, "mindless-snack")
+                        new CartItem("Amul Taaza Milk 500ml + Farm Eggs (6)", 1, 85, "essential-grocery"),
+                        new CartItem("Belgian Dark Chocolate Ice Cream Tub", 1, 210, "indulgence-dessert"),
+                        new CartItem("Red Bull Energy Drink (250ml)", 1, 105, "midnight-caffeine"),
+                        new CartItem("Lay's Magic Masala (Party Pack)", 1, 55, "mindless-snack")
                 ),
                 new FitbitSnapshot(
                         5.4,
@@ -179,7 +180,7 @@ public class PresetCatalog {
                                 List.of("Bananas (6)", "Rolled Oats", "Peanut Butter")
                         )
                 ),
-                "Ruko zara! 11:55 PM pe ice cream tub, party chips, aur Red Bull? Kal 5.4 ghante soye the aur abhi caffeine mangwa rahe ho! ₹490 ka 10-minute regret justify karo—22 seconds start now!"
+                "Ruko zara! ₹85 ke Milk aur Eggs lene aaye the, aur ₹30 delivery bachane ke chakkar mein ₹370 ka ice cream, chips aur Red Bull bhar liya? Kal 5.4 ghante soye the—junk hatao ya apna case argue karo!"
         ));
 
         register(new ScenarioPreset(
@@ -216,6 +217,33 @@ public class PresetCatalog {
                         )
                 ),
                 "Court notices a ₹1,240 Swiggy order at 8:30 PM, lekin Fitbit score clean hai—7.6 ghante sleep aur 8,420 steps! Kya yeh genuine friends watch-party hai? Bolo, aur apna Weekly Golden Cheat Pass claim karo!"
+        ));
+
+        register(new ScenarioPreset(
+                "zomato-genuine-thali",
+                "9:05 PM Homestyle Dal-Roti Thali",
+                "0 orders today, 0 Zepto groceries in 48h, ≤₹240 survival cap & zero dessert — passes fact-check!",
+                "Zomato",
+                "Ghar Ka Swad — Homestyle Kitchen",
+                "9:05 PM",
+                195,
+                20,
+                215,
+                215,
+                "Clean ₹215 homestyle meal within ≤₹240 survival cap — eligible for instant unlock",
+                false,
+                List.of(
+                        new CartItem("Phulka Dal-Sabzi Homestyle Thali", 1, 195, "clean-meal")
+                ),
+                new FitbitSnapshot(
+                        7.5,
+                        38,
+                        7920,
+                        64,
+                        "Recovered & active (7.5h sleep, 7,920 steps, Stress 38/100)"
+                ),
+                List.of(),
+                "Court check: aaj zero orders hain, pichle 48 ghante mein koi Zepto grocery nahi aayi, aur ₹215 ki simple dal-roti thali hai bina kisi dessert ke. Bas confirm karo ki kitchen khali hai—unlock kar dungi!"
         ));
     }
 

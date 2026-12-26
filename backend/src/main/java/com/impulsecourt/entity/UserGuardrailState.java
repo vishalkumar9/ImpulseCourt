@@ -27,6 +27,11 @@ public class UserGuardrailState {
     @Column(nullable = false)
     private int walkoutStreakCount;
 
+    private Integer impulsesBeatenCount;
+
+    @Column(length = 16)
+    private String cheatPassWeekKey;
+
     @Column(nullable = false)
     private Instant updatedAt;
 
@@ -46,6 +51,7 @@ public class UserGuardrailState {
         this.weeklyCheatPassLimit = weeklyCheatPassLimit;
         this.totalSavedInr = totalSavedInr;
         this.walkoutStreakCount = walkoutStreakCount;
+        this.impulsesBeatenCount = 0;
         this.updatedAt = updatedAt;
     }
 
@@ -53,10 +59,15 @@ public class UserGuardrailState {
     public int getWeeklyCheatPassesRemaining() { return weeklyCheatPassesRemaining; }
     public void setWeeklyCheatPassesRemaining(int weeklyCheatPassesRemaining) { this.weeklyCheatPassesRemaining = weeklyCheatPassesRemaining; }
     public int getWeeklyCheatPassLimit() { return weeklyCheatPassLimit; }
+    public void setWeeklyCheatPassLimit(int weeklyCheatPassLimit) { this.weeklyCheatPassLimit = weeklyCheatPassLimit; }
     public int getTotalSavedInr() { return totalSavedInr; }
     public void setTotalSavedInr(int totalSavedInr) { this.totalSavedInr = totalSavedInr; }
     public int getWalkoutStreakCount() { return walkoutStreakCount; }
     public void setWalkoutStreakCount(int walkoutStreakCount) { this.walkoutStreakCount = walkoutStreakCount; }
+    public int getImpulsesBeatenCount() { return impulsesBeatenCount == null ? 0 : impulsesBeatenCount; }
+    public void setImpulsesBeatenCount(Integer impulsesBeatenCount) { this.impulsesBeatenCount = impulsesBeatenCount; }
+    public String getCheatPassWeekKey() { return cheatPassWeekKey; }
+    public void setCheatPassWeekKey(String cheatPassWeekKey) { this.cheatPassWeekKey = cheatPassWeekKey; }
     public Instant getUpdatedAt() { return updatedAt; }
     public void setUpdatedAt(Instant updatedAt) { this.updatedAt = updatedAt; }
 }

@@ -21,4 +21,11 @@ All Sarvam AI integrations live in [`SarvamAiClient.java`](backend/src/main/java
    cd backend
    mvn spring-boot:run
    ```
-3. Server starts at `http://localhost:8080` (`GET /api/health`, `GET /api/presets`, `POST /api/court/intercept`).
+   Backend starts at `http://localhost:8080` (`GET /api/health`, `GET /api/presets`, `POST /api/court/intercept`, `POST /api/court/defend-voice`, `POST /api/court/defend-text`, `GET /api/court/guardrail`).
+3. Run the Virtual Smartphone UI (React + Vite + Tailwind, proxies `/api` to `:8080`):
+   ```bash
+   cd client
+   npm install
+   npm run dev
+   ```
+   Open `http://localhost:5173` to test the Virtual Phone (**Swiggy / Zomato / Zepto / Fitbit**), browser microphone defense, 4-Layer Perjury Fact-Checker, and 1/Week Golden Cheat/Party Pass.

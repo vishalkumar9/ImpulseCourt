@@ -549,8 +549,18 @@ public class SarvamAiClient {
 
     private PrismResult buildFallbackPrism(String stateContext, long latencyMs, String model) {
         String normalized = stateContext == null ? "" : stateContext.toLowerCase(Locale.ROOT);
-        boolean isSocial = normalized.contains("party") || normalized.contains("friends") || normalized.contains("stress=3");
-        boolean isStress = normalized.contains("stress") && (normalized.contains("82") || normalized.contains("88") || normalized.contains("office"));
+        boolean isPerjury = normalized.contains("verdict_hint=perjury") || normalized.contains("perjury_detected=true");
+        boolean isPassDenied = normalized.contains("verdict_hint=pass_denied");
+        boolean isCouponFomo = normalized.contains("verdict_hint=coupon_fomo");
+        boolean isTrimPlea = normalized.contains("verdict_hint=trim_plea");
+        boolean isWalkout = normalized.contains("verdict_hint=walkout");
+        boolean isGenuine = normalized.contains("verdict_hint=genuine_clean")
+                || normalized.contains("zomato-genuine-thali")
+                || normalized.contains("homestyle thali")
+                || isCustomCleanLowCravingContext(normalized);
+        boolean isSocial = normalized.contains("verdict_hint=cheat_pass") || normalized.contains("party") || normalized.contains("friends") || normalized.contains("hrv_stress=34");
+        boolean isStress = (normalized.contains("stress") && (normalized.contains("82") || normalized.contains("88") || normalized.contains("office")))
+                || extractNumericValue(normalized, "hrv_stress=") >= 70;
         boolean isMidnight = normalized.contains("12:42 am") || normalized.contains("11:55 pm") || normalized.contains("midnight") || normalized.contains("choco lava");
 
         String choice;
@@ -561,7 +571,67 @@ public class SarvamAiClient {
         Map<String, Double> scoreProbs = new LinkedHashMap<>();
         double emotionalProb;
 
-        if (isSocial) {
+        if (isPerjury || isPassDenied || isCouponFomo) {
+            choice = "late_night_craving";
+            confidence = 0.94;
+            catProbs.put("late_night_craving", 0.72);
+            catProbs.put("stress_eating", 0.21);
+            catProbs.put("genuine_hunger", 0.04);
+            catProbs.put("social_occasion", 0.03);
+            urgeScore = 3.84;
+            scoreConfidence = 0.91;
+            scoreProbs.put("0", 0.01);
+            scoreProbs.put("1", 0.02);
+            scoreProbs.put("2", 0.05);
+            scoreProbs.put("3", 0.26);
+            scoreProbs.put("4", 0.66);
+            emotionalProb = isPassDenied ? 0.95 : (isCouponFomo ? 0.94 : 0.91);
+        } else if (isGenuine) {
+            choice = "genuine_hunger";
+            confidence = 0.89;
+            catProbs.put("genuine_hunger", 0.82);
+            catProbs.put("stress_eating", 0.09);
+            catProbs.put("late_night_craving", 0.05);
+            catProbs.put("social_occasion", 0.04);
+            urgeScore = 0.72;
+            scoreConfidence = 0.85;
+            scoreProbs.put("0", 0.48);
+            scoreProbs.put("1", 0.36);
+            scoreProbs.put("2", 0.11);
+            scoreProbs.put("3", 0.03);
+            scoreProbs.put("4", 0.02);
+            emotionalProb = 0.18;
+        } else if (isTrimPlea) {
+            choice = "genuine_hunger";
+            confidence = 0.76;
+            catProbs.put("genuine_hunger", 0.56);
+            catProbs.put("late_night_craving", 0.24);
+            catProbs.put("stress_eating", 0.14);
+            catProbs.put("social_occasion", 0.06);
+            urgeScore = 1.62;
+            scoreConfidence = 0.78;
+            scoreProbs.put("0", 0.14);
+            scoreProbs.put("1", 0.42);
+            scoreProbs.put("2", 0.29);
+            scoreProbs.put("3", 0.11);
+            scoreProbs.put("4", 0.04);
+            emotionalProb = 0.38;
+        } else if (isWalkout) {
+            choice = "stress_eating";
+            confidence = 0.88;
+            catProbs.put("stress_eating", 0.78);
+            catProbs.put("late_night_craving", 0.14);
+            catProbs.put("genuine_hunger", 0.05);
+            catProbs.put("social_occasion", 0.03);
+            urgeScore = 2.65;
+            scoreConfidence = 0.82;
+            scoreProbs.put("0", 0.03);
+            scoreProbs.put("1", 0.08);
+            scoreProbs.put("2", 0.31);
+            scoreProbs.put("3", 0.43);
+            scoreProbs.put("4", 0.15);
+            emotionalProb = 0.54;
+        } else if (isSocial) {
             choice = "social_occasion";
             confidence = 0.87;
             catProbs.put("social_occasion", 0.84);
@@ -644,6 +714,48 @@ public class SarvamAiClient {
                 model,
                 PRISM_DECISIONS_URL
         );
+    }
+
+    private static boolean isCustomCleanLowCravingContext(String normalized) {
+        if (!normalized.contains("preset=custom-scenario")) {
+            return false;
+        }
+        double total = extractNumericValue(normalized, "total_inr=");
+        double stress = extractNumericValue(normalized, "hrv_stress=");
+        double sleep = extractNumericValue(normalized, "sleep_hours=");
+        boolean hasIndulgence = normalized.contains("tag=indulgence-dessert")
+                || normalized.contains("tag=mindless-snack")
+                || normalized.contains("tag=sugar-spike")
+                || normalized.contains("tag=midnight-caffeine")
+                || normalized.contains("tag=padding")
+                || normalized.contains("tag=impulse-addon");
+        boolean emptyReceipts = normalized.contains("cross_app_evidence=[]");
+        return total > 0 && total <= 240 && !hasIndulgence && emptyReceipts && (stress < 60 || sleep >= 6.0);
+    }
+
+    private static double extractNumericValue(String text, String key) {
+        int idx = text.indexOf(key);
+        if (idx < 0) {
+            return -1;
+        }
+        int start = idx + key.length();
+        int end = start;
+        while (end < text.length()) {
+            char c = text.charAt(end);
+            if (Character.isDigit(c) || c == '.') {
+                end++;
+            } else {
+                break;
+            }
+        }
+        if (end == start) {
+            return -1;
+        }
+        try {
+            return Double.parseDouble(text.substring(start, end));
+        } catch (NumberFormatException ex) {
+            return -1;
+        }
     }
 
     private void recordTelemetry(
