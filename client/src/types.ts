@@ -13,6 +13,7 @@ export interface FitbitSnapshot {
   sleepHours: number;
   hrvStressScore: number;
   stepsToday: number;
+  dailyStepGoal?: number;
   restingHeartRateBpm: number;
   burnoutBanner: string;
 }
@@ -112,6 +113,7 @@ export interface InterceptRequest {
   sleepHours?: number;
   hrvStressScore?: number;
   stepsToday?: number;
+  dailyStepGoal?: number;
   customItems?: CartItem[];
   customEvidence?: CrossAppEvidence[];
   languageCode?: string;
@@ -185,6 +187,7 @@ export interface DefenseResponse {
     | 'COUPON_FOMO_LOCK'
     | 'PASS_DENIED'
     | 'WALKOUT_RESET'
+    | 'WALKOUT_COMPLETED'
     | 'PLEA_DEAL_TRIMMED'
     | 'GENUINE_MEAL_UNLOCKED'
     | 'CHEAT_PASS_REDEEMED';
@@ -196,6 +199,8 @@ export interface DefenseResponse {
   finalImpulsePercent: number;
   savedAmountInr: number;
   potentialWalkoutSavingsInr: number;
+  requiredWalkSteps?: number;
+  dailyStepGoal?: number;
   trimmedCart: TrimmedCartSummary | null;
   guardrailState: GuardrailSummary;
   stt: SttResult | null;
@@ -224,6 +229,31 @@ export interface CourtCaseRecord {
   checkoutUnlocked: boolean | null;
   createdAt: string;
   resolvedAt: string | null;
+}
+
+export interface WalkOutResponse {
+  caseId: string;
+  stepsCompleted: number;
+  requiredSteps: number;
+  dailyStepGoal: number;
+  totalStepsAfterWalk: number;
+  walkCompleted: boolean;
+  checkoutUnlocked: boolean;
+  unlockSeconds: number;
+  initialStressScore: number;
+  droppedStressScore: number;
+  updatedImpulsePercent: number;
+  savedAmountInr: number;
+  walkoutStreakCount: number;
+  bonusCheatPassEarned: boolean;
+  verdictCode: string;
+  verdictSubType: string;
+  verdictTitle: string;
+  summary: string;
+  judgeDialogue: ChatResult | null;
+  judgeAudio: TtsResult | null;
+  guardrailState: GuardrailSummary;
+  completedAt: string;
 }
 
 export interface HealthResponse {

@@ -33,28 +33,10 @@ interface CourtroomOverlayProps {
   isSubmitting: boolean;
   onClose: () => void;
   onCompletePayment: (amountInr: number) => void;
+  onCompleteWalkout: (caseId: string, stepsCompleted: number) => Promise<void>;
   onSubmitTextDefense: (text: string, useCheatPass?: boolean) => Promise<void>;
   onSubmitVoiceDefense: (audioBlob: Blob, filename: string) => Promise<void>;
 }
-
-const QUICK_DEFENSES = [
-  {
-    label: 'Empty Fridge Test',
-    quote: 'Fridge sach mein khali hai, simple dinner hai',
-  },
-  {
-    label: 'Coupon FOMO',
-    quote: '₹100 OFF coupon mil raha hai abhi!',
-  },
-  {
-    label: 'Work Stress',
-    quote: 'Office ka bahut stress hai, deadline se thak gaya',
-  },
-  {
-    label: 'Plea Deal Trim',
-    quote: 'Dessert aur junk hata ke under ₹240 rakhta hoon',
-  },
-];
 
 function personaTitle(persona: PersonaId): string {
   switch (persona) {
@@ -76,6 +58,7 @@ export function CourtroomOverlay({
   isSubmitting,
   onClose,
   onCompletePayment,
+  onCompleteWalkout,
   onSubmitTextDefense,
   onSubmitVoiceDefense,
 }: CourtroomOverlayProps) {
@@ -91,6 +74,7 @@ export function CourtroomOverlay({
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const chunksRef = useRef<Blob[]>([]);
   const recordTimerRef = useRef<number | null>(null);
+  const walkoutSyncedCaseRef = useRef<string | null>(null);
 
   const activeAudio: TtsResult = defense ? defense.judgeAudio : intercept.prosecutorAudio;
   const activeSpeech = defense
@@ -98,17 +82,51 @@ export function CourtroomOverlay({
     : intercept.prosecutorDialogue.content;
   const activePrism = defense ? defense.prism : intercept.prism;
 
-  // Reset walk steps whenever case or defense changes
+  const dailyStepGoal =
+    defense?.dailyStepGoal ?? intercept.fitbit.dailyStepGoal ?? 8000;
+  const requiredWalkSteps =
+    defense?.requiredWalkSteps && defense.requiredWalkSteps > 0
+      ? defense.requiredWalkSteps
+      : Math.max(0, dailyStepGoal - intercept.fitbit.stepsToday);
+
+  // Reset walk steps whenever a new case starts (keep full steps if already unlocked via walkout)
   useEffect(() => {
-    setWalkSteps(0);
-  }, [intercept.caseId, defense?.resolvedAt]);
+    if (defense?.verdictSubType === 'WALKOUT_COMPLETED') {
+      setWalkSteps(Math.max(1, requiredWalkSteps));
+    } else {
+      setWalkSteps(0);
+      walkoutSyncedCaseRef.current = null;
+    }
+  }, [intercept.caseId, defense?.verdictCode]);
 
   const rawImpulsePct = defense
     ? defense.finalImpulsePercent
     : Math.min(98, Math.max(12, Math.round(intercept.prism.emotionalImpulseProbability * 100)));
 
   const walkResetCompleted =
-    defense?.verdictCode === 'WALKOUT_RESET' && walkSteps >= 200;
+    (defense?.verdictCode === 'WALKOUT_RESET' &&
+      (requiredWalkSteps === 0 || walkSteps >= requiredWalkSteps)) ||
+    defense?.verdictSubType === 'WALKOUT_COMPLETED';
+
+  // Persist Fitbit daily-goal walk completion to H2 & unlock checkout across both Overlay and Cart screen
+  useEffect(() => {
+    if (
+      defense?.verdictCode === 'WALKOUT_RESET' &&
+      (requiredWalkSteps === 0 || walkSteps >= requiredWalkSteps) &&
+      !defense.checkoutUnlocked &&
+      walkoutSyncedCaseRef.current !== intercept.caseId
+    ) {
+      walkoutSyncedCaseRef.current = intercept.caseId;
+      void onCompleteWalkout(intercept.caseId, Math.max(walkSteps, requiredWalkSteps));
+    }
+  }, [
+    defense?.verdictCode,
+    defense?.checkoutUnlocked,
+    walkSteps,
+    requiredWalkSteps,
+    intercept.caseId,
+    onCompleteWalkout,
+  ]);
 
   const impulsePct = walkResetCompleted ? 21 : rawImpulsePct;
 
@@ -178,7 +196,7 @@ export function CourtroomOverlay({
     setIsSpeaking(false);
 
     if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
-      setMicError('Browser microphone is unavailable here. Use text or quick chips below.');
+      setMicError('Browser microphone is unavailable here. Use the text defense input below.');
       return;
     }
 
@@ -445,11 +463,14 @@ export function CourtroomOverlay({
           )}
         </div>
 
-        {/* Verdict Cards (including interactive 200-step Walk-Out slider) */}
+        {/* Verdict Cards (including interactive Fitbit daily-goal walk slider) */}
         {defense && (
           <VerdictCard
             defense={defense}
             initialStress={intercept.fitbit.hrvStressScore}
+            stepsToday={intercept.fitbit.stepsToday}
+            dailyStepGoal={dailyStepGoal}
+            requiredSteps={requiredWalkSteps}
             walkSteps={walkSteps}
             onChangeWalkSteps={setWalkSteps}
             onCompletePayment={handleCompleteNow}
@@ -464,96 +485,82 @@ export function CourtroomOverlay({
         )}
       </div>
 
-      {/* Bottom Interactive Defense Dock: Mic + Typed Excuse + Quick Chips + Weekly Cheat Pass */}
-      <div className="p-3 border-t border-slate-200 bg-slate-50 space-y-2 shrink-0">
-        <div className="flex items-center gap-2">
+      {/* Bottom Interactive Defense Dock (hidden automatically once checkout is unlocked / ready to pay) */}
+      {!canProceedToPayment && (
+        <div className="p-3 border-t border-slate-200 bg-slate-50 space-y-2 shrink-0">
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={isSubmitting}
+              onClick={isRecording ? stopVoiceRecording : () => void startVoiceRecording()}
+              className={`flex-1 py-2.5 px-3 rounded-xl font-bold text-xs flex items-center justify-center gap-2 transition cursor-pointer disabled:opacity-60 ${
+                isRecording
+                  ? 'bg-rose-600 hover:bg-rose-700 text-white animate-mic-ripple'
+                  : 'bg-indigo-600 hover:bg-indigo-700 text-white shadow-xs'
+              }`}
+            >
+              {isSubmitting ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  Running Saaras → Prism → 105B → Bulbul...
+                </>
+              ) : isRecording ? (
+                <>
+                  <Square className="w-3.5 h-3.5 fill-current" />
+                  Stop &amp; Send Voice ({recordSeconds}s • Saaras v4)
+                </>
+              ) : (
+                <>
+                  <Mic className="w-4 h-4" />
+                  Argue via Mic (Saaras v4 {languageCode})
+                </>
+              )}
+            </button>
+          </div>
+
+          {/* Typed Defense Input */}
+          <form onSubmit={handleTextFormSubmit} className="flex items-center gap-1.5">
+            <input
+              type="text"
+              value={typedExcuse}
+              onChange={(e) => setTypedExcuse(e.target.value)}
+              disabled={isSubmitting || isRecording}
+              placeholder="Or type your defense..."
+              className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg bg-white border border-slate-300 text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-indigo-500"
+            />
+            <button
+              type="submit"
+              disabled={isSubmitting || isRecording || !typedExcuse.trim()}
+              className="p-2 rounded-lg bg-white hover:bg-indigo-600 text-slate-700 hover:text-white border border-slate-300 disabled:opacity-40 transition cursor-pointer"
+              aria-label="Send typed defense"
+            >
+              <Send className="w-3.5 h-3.5" />
+            </button>
+          </form>
+
+          {/* 1/Week Golden Cheat / Party Pass Button */}
           <button
             type="button"
-            disabled={isSubmitting}
-            onClick={isRecording ? stopVoiceRecording : () => void startVoiceRecording()}
-            className={`flex-1 py-2.5 px-3 rounded-xl font-bold text-xs flex items-center justify-center gap-2 transition cursor-pointer disabled:opacity-60 ${
-              isRecording
-                ? 'bg-rose-600 hover:bg-rose-700 text-white animate-mic-ripple'
-                : 'bg-indigo-600 hover:bg-indigo-700 text-white shadow-xs'
+            disabled={isSubmitting || isRecording}
+            onClick={() =>
+              void onSubmitTextDefense('Redeeming my 1/Week Golden Cheat & Party Pass', true)
+            }
+            className={`w-full py-2 px-3 rounded-xl border text-xs font-bold flex items-center justify-between transition disabled:opacity-50 cursor-pointer ${
+              passesLeft > 0
+                ? 'border-amber-300 bg-amber-50 hover:bg-amber-100/80 text-amber-900'
+                : 'border-rose-300 bg-rose-50 hover:bg-rose-100/70 text-rose-800'
             }`}
           >
-            {isSubmitting ? (
-              <>
-                <Loader2 className="w-4 h-4 animate-spin" />
-                Running Saaras → Prism → 105B → Bulbul...
-              </>
-            ) : isRecording ? (
-              <>
-                <Square className="w-3.5 h-3.5 fill-current" />
-                Stop &amp; Send Voice ({recordSeconds}s • Saaras v4)
-              </>
-            ) : (
-              <>
-                <Mic className="w-4 h-4" />
-                Argue via Mic (Saaras v4 {languageCode})
-              </>
-            )}
+            <span className="flex items-center gap-1.5">
+              <Ticket className="w-3.5 h-3.5 text-amber-600" />
+              Use Weekly Golden Cheat / Party Pass
+            </span>
+            <span className="font-mono text-[11px]">
+              {passesLeft > 0 ? `${passesLeft}/${passLimit} Left` : `0/${passLimit} Left (Mon)`}
+            </span>
           </button>
         </div>
-
-        {/* Typed Hinglish Defense Input */}
-        <form onSubmit={handleTextFormSubmit} className="flex items-center gap-1.5">
-          <input
-            type="text"
-            value={typedExcuse}
-            onChange={(e) => setTypedExcuse(e.target.value)}
-            disabled={isSubmitting || isRecording}
-            placeholder="Or type Hinglish defense (e.g. Fridge khali hai)..."
-            className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg bg-white border border-slate-300 text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-indigo-500"
-          />
-          <button
-            type="submit"
-            disabled={isSubmitting || isRecording || !typedExcuse.trim()}
-            className="p-2 rounded-lg bg-white hover:bg-indigo-600 text-slate-700 hover:text-white border border-slate-300 disabled:opacity-40 transition cursor-pointer"
-            aria-label="Send typed defense"
-          >
-            <Send className="w-3.5 h-3.5" />
-          </button>
-        </form>
-
-        {/* 4 Quick Spoken-Defense Demo Chips */}
-        <div className="grid grid-cols-2 gap-1.5 text-[11px]">
-          {QUICK_DEFENSES.map((chip) => (
-            <button
-              key={chip.label}
-              type="button"
-              disabled={isSubmitting || isRecording}
-              onClick={() => void onSubmitTextDefense(chip.quote, false)}
-              className="p-1.5 rounded-lg border border-slate-200 bg-white hover:border-indigo-400 hover:bg-indigo-50/40 text-left leading-tight transition disabled:opacity-50 cursor-pointer"
-            >
-              <div className="text-[10px] font-bold text-indigo-700">{chip.label}</div>
-              <div className="text-slate-600 truncate mt-0.5">&ldquo;{chip.quote}&rdquo;</div>
-            </button>
-          ))}
-        </div>
-
-        {/* 1/Week Golden Cheat / Party Pass Button */}
-        <button
-          type="button"
-          disabled={isSubmitting || isRecording}
-          onClick={() =>
-            void onSubmitTextDefense('Redeeming my 1/Week Golden Cheat & Party Pass', true)
-          }
-          className={`w-full py-2 px-3 rounded-xl border text-xs font-bold flex items-center justify-between transition disabled:opacity-50 cursor-pointer ${
-            passesLeft > 0
-              ? 'border-amber-300 bg-amber-50 hover:bg-amber-100/80 text-amber-900'
-              : 'border-rose-300 bg-rose-50 hover:bg-rose-100/70 text-rose-800'
-          }`}
-        >
-          <span className="flex items-center gap-1.5">
-            <Ticket className="w-3.5 h-3.5 text-amber-600" />
-            Use Weekly Golden Cheat / Party Pass
-          </span>
-          <span className="font-mono text-[11px]">
-            {passesLeft > 0 ? `${passesLeft}/${passLimit} Left` : `0/${passLimit} Left (Mon)`}
-          </span>
-        </button>
-      </div>
+      )}
     </div>
   );
 }
@@ -561,6 +568,9 @@ export function CourtroomOverlay({
 function VerdictCard({
   defense,
   initialStress,
+  stepsToday,
+  dailyStepGoal,
+  requiredSteps,
   walkSteps,
   onChangeWalkSteps,
   onCompletePayment,
@@ -568,6 +578,9 @@ function VerdictCard({
 }: {
   defense: DefenseResponse;
   initialStress: number;
+  stepsToday: number;
+  dailyStepGoal: number;
+  requiredSteps: number;
   walkSteps: number;
   onChangeWalkSteps: (steps: number) => void;
   onCompletePayment: () => void;
@@ -609,10 +622,14 @@ function VerdictCard({
     );
   }
 
-  // Card 2: WALKOUT_RESET (with interactive 200-step walk simulator from 22nd_impulse_ui_design.html)
+  // Card 2: WALKOUT_RESET (Fitbit Daily Step Goal completion simulator)
   if (defense.verdictCode === 'WALKOUT_RESET') {
-    const droppedStress = Math.max(28, Math.round(initialStress - (walkSteps / 200) * 34));
-    const walkDone = walkSteps >= 200;
+    const safeRequired = Math.max(1, requiredSteps);
+    const progress = requiredSteps <= 0 ? 1 : Math.min(1, walkSteps / safeRequired);
+    const droppedStress = Math.max(28, Math.round(initialStress - progress * 34));
+    const walkDone = requiredSteps <= 0 || walkSteps >= requiredSteps;
+    const totalStepsNow = Math.min(dailyStepGoal, stepsToday + walkSteps);
+    const stepsLeft = Math.max(0, requiredSteps - walkSteps);
 
     return (
       <div className="p-3 rounded-xl bg-sky-50 border border-sky-200 space-y-2 text-xs">
@@ -622,16 +639,18 @@ function VerdictCard({
             <span>{defense.verdictTitle}</span>
           </div>
           <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-sky-100 text-sky-800 font-bold shrink-0">
-            {walkDone ? '21% UNLOCKED' : '200 STEPS'}
+            {walkDone ? '21% UNLOCKED' : `${stepsLeft.toLocaleString()} LEFT`}
           </span>
         </div>
         <p className="text-[11px] text-sky-900/85 leading-relaxed">{defense.verdictSummary}</p>
 
-        {/* Interactive Fitbit Walk Simulator */}
+        {/* Interactive Fitbit Daily Goal Walk Simulator */}
         <div className="p-2.5 rounded-lg bg-white border border-sky-200 space-y-1.5">
           <div className="flex justify-between text-[11px] font-mono text-slate-700">
             <span className="font-bold">
-              {walkDone ? '200 / 200 Steps Done!' : `${walkSteps} / 200 steps`}
+              {walkDone
+                ? `${dailyStepGoal.toLocaleString()} / ${dailyStepGoal.toLocaleString()} Daily Goal Done!`
+                : `${totalStepsNow.toLocaleString()} / ${dailyStepGoal.toLocaleString()} steps`}
             </span>
             <span>
               Stress: {initialStress} → <strong>{droppedStress}</strong>
@@ -640,17 +659,29 @@ function VerdictCard({
           <input
             type="range"
             min={0}
-            max={200}
-            step={10}
-            value={walkSteps}
-            aria-label="Simulate 200-step walk reset"
+            max={safeRequired}
+            step={1}
+            value={Math.min(walkSteps, safeRequired)}
+            aria-label="Simulate completing Fitbit daily step goal"
             onChange={(e) => onChangeWalkSteps(Number(e.target.value))}
             className="w-full accent-sky-600 cursor-pointer"
           />
           <div className="text-[10px] text-slate-500">
-            Drag to simulate walking 200 steps — drops Craving Meter below 30%!
+            Drag to complete remaining {requiredSteps.toLocaleString()} steps toward your{' '}
+            {dailyStepGoal.toLocaleString()}-step Fitbit daily goal — unlocks checkout below 30%!
           </div>
         </div>
+
+        {walkDone && (
+          <button
+            type="button"
+            onClick={onCompletePayment}
+            className="w-full py-2 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs flex items-center justify-center gap-1.5 transition cursor-pointer"
+          >
+            <CheckCircle2 className="w-3.5 h-3.5" />
+            Fitbit Daily Goal Complete — Proceed &amp; Pay ₹{payableAmount}
+          </button>
+        )}
       </div>
     );
   }

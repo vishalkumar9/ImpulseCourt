@@ -8,6 +8,7 @@ import {
   Ticket,
 } from 'lucide-react';
 import {
+  completeWalkout,
   defendWithText,
   defendWithVoice,
   fetchGuardrail,
@@ -258,6 +259,48 @@ export default function App() {
     setPaidOrderAmount(amountInr);
   };
 
+  const handleCompleteWalkout = async (caseId: string, stepsCompleted: number) => {
+    try {
+      const res = await completeWalkout(caseId, stepsCompleted, {
+        persona,
+        languageCode,
+      });
+      if (res.walkCompleted && res.checkoutUnlocked) {
+        setGuardrail(res.guardrailState);
+        setActiveDefense((prev) =>
+          prev && prev.caseId === caseId
+            ? {
+                ...prev,
+                status: 'CHECKOUT_UNLOCKED',
+                checkoutUnlocked: true,
+                unlockSeconds: res.unlockSeconds,
+                finalImpulsePercent: res.updatedImpulsePercent,
+                verdictSubType: 'WALKOUT_COMPLETED',
+                verdictTitle: res.verdictTitle,
+                verdictSummary: res.summary,
+                judgeDialogue: res.judgeDialogue ?? prev.judgeDialogue,
+                judgeAudio: res.judgeAudio ?? prev.judgeAudio,
+                guardrailState: res.guardrailState,
+              }
+            : prev
+        );
+        void refreshDocketAndGuardrail();
+      }
+    } catch {
+      // Fallback: unlock locally even if background persistence call fails
+      setActiveDefense((prev) =>
+        prev && prev.caseId === caseId
+          ? {
+              ...prev,
+              checkoutUnlocked: true,
+              unlockSeconds: 90,
+              finalImpulsePercent: 21,
+            }
+          : prev
+      );
+    }
+  };
+
   const handleResetDemo = async () => {
     setIsResetting(true);
     try {
@@ -486,6 +529,7 @@ export default function App() {
                       isSubmitting={isDefending}
                       onClose={() => setActiveIntercept(null)}
                       onCompletePayment={handleCompletePayment}
+                      onCompleteWalkout={handleCompleteWalkout}
                       onSubmitTextDefense={handleSubmitTextDefense}
                       onSubmitVoiceDefense={handleSubmitVoiceDefense}
                     />

@@ -28,6 +28,7 @@ import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -47,8 +48,24 @@ import java.util.stream.Collectors;
 public class CourtroomService {
 
     public static final int SURVIVAL_MEAL_CAP_INR = 240;
+    public static final int GENUINE_STRESS_CAP_INR = 450;
     public static final int COOLDOWN_MINUTES = 45;
     public static final int UNLOCK_SECONDS = 90;
+
+    private static final List<String> HEALTHY_FOOD_KEYWORDS = List.of(
+            "salad", "thali", "dal", "roti", "phulka", "khichdi", "idli", "dosa",
+            "poha", "upma", "oats", "fruit", "fruits", "grilled", "boiled", "soup",
+            "smoothie", "sprouts", "protein", "eggs", "egg", "milk", "curd", "yogurt",
+            "sabzi", "quinoa", "brown rice", "healthy", "paneer tikka", "chicken breast",
+            "homestyle", "buttermilk", "chaas", "coconut water", "steamed", "millet"
+    );
+
+    private static final Set<String> HEALTHY_TAGS = Set.of(
+            "clean-meal",
+            "homestyle-meal",
+            "healthy-meal",
+            "essential-grocery"
+    );
 
     private static final Set<String> INDULGENCE_TAGS = Set.of(
             "indulgence-dessert",
@@ -67,10 +84,11 @@ public class CourtroomService {
     );
 
     private static final String VERDICT_SYSTEM_PROMPT = """
-            You are the presiding Judge inside ImpulseCourt delivering a final courtroom verdict after fact-checking the user's defense.
-            Respond in sharp, punchy Hinglish (Roman script, max 2 short sentences, under 52 words).
-            Explicitly reference the hard fact-check findings (cart price, dessert/padding item, Zepto/Zomato receipt, weekly excuse replay count, or Weekly Cheat Pass status)
-            and clearly state the final ruling. Stay witty, firm, and human.
+            You are the presiding Judge inside ImpulseCourt having a live, real-time spoken conversation with the user.
+            Respond in sharp, punchy, natural conversational style matching the target language, maximum 2 short sentences (under 55 words).
+            ALWAYS directly acknowledge and reply to the SPECIFIC words/reason the user just spoke right now, and clearly state the current verdict (unlocked, walk required, plea deal, or locked).
+            STRICT FACTUAL GROUNDING: ONLY cite cart items, prices, Fitbit metrics, and Cross-App Receipts explicitly listed in the prompt below. NEVER invent, guess, or hallucinate any receipt, app name, restaurant, amount, or time that is not explicitly provided! If Cross-App Receipts says NONE, do NOT mention any receipt.
+            CRITICAL: Never repeat your earlier opening line or previous wording—answer their latest statement directly like a real human conversation!
             """;
 
     private final CourtCaseRepository courtCaseRepository;
@@ -106,6 +124,40 @@ public class CourtroomService {
             String languageCode,
             String speaker,
             Boolean useCheatPass
+    ) {}
+
+    public record WalkOutRequest(
+            String caseId,
+            Integer stepsCompleted,
+            Boolean swapLocalAlternative,
+            String persona,
+            String languageCode,
+            String speaker
+    ) {}
+
+    public record WalkOutResponse(
+            String caseId,
+            int stepsCompleted,
+            int requiredSteps,
+            int dailyStepGoal,
+            int totalStepsAfterWalk,
+            boolean walkCompleted,
+            boolean checkoutUnlocked,
+            int unlockSeconds,
+            int initialStressScore,
+            int droppedStressScore,
+            int updatedImpulsePercent,
+            int savedAmountInr,
+            int walkoutStreakCount,
+            boolean bonusCheatPassEarned,
+            String verdictCode,
+            String verdictSubType,
+            String verdictTitle,
+            String summary,
+            ChatResult judgeDialogue,
+            TtsResult judgeAudio,
+            GuardrailSummary guardrailState,
+            Instant completedAt
     ) {}
 
     public record PerjuryLayerResult(
@@ -148,6 +200,8 @@ public class CourtroomService {
             int finalImpulsePercent,
             int savedAmountInr,
             int potentialWalkoutSavingsInr,
+            int requiredWalkSteps,
+            int dailyStepGoal,
             TrimmedCartSummary trimmedCart,
             GuardrailSummary guardrailState,
             SttResult stt,
@@ -240,6 +294,167 @@ public class CourtroomService {
     }
 
     @Transactional
+    public WalkOutResponse completeWalkout(WalkOutRequest request, String clientIp) {
+        if (request == null || request.caseId() == null || request.caseId().isBlank()) {
+            throw new IllegalArgumentException("caseId is required");
+        }
+        int steps = request.stepsCompleted() == null ? 0 : Math.max(0, request.stepsCompleted());
+        CourtCase courtCase = courtCaseRepository.findById(request.caseId().trim())
+                .orElseThrow(() -> new NoSuchElementException("Court case not found: " + request.caseId()));
+        InterceptCaseContext ctx = resolveCaseContext(courtCase);
+        UserGuardrailState guardrail = courtService.getOrInitializeGuardrailState();
+        String persona = CourtService.normalizePersona(request.persona());
+        String effectiveLanguageCode = CourtService.normalizeLanguageCode(request.languageCode());
+
+        int initialStress = ctx.fitbit().hrvStressScore();
+        int dailyGoal = ctx.fitbit().dailyStepGoal();
+        int stepsBeforeWalk = ctx.fitbit().stepsToday();
+        int requiredSteps = ctx.fitbit().remainingStepsForGoal();
+        int totalStepsAfterWalk = stepsBeforeWalk + steps;
+        double progressRatio = requiredSteps <= 0 ? 1.0 : Math.min(1.0, steps / (double) requiredSteps);
+        int droppedStress = Math.max(28, (int) Math.round(initialStress - progressRatio * 34.0));
+        boolean walkDone = requiredSteps == 0 || steps >= requiredSteps;
+
+        if (!walkDone) {
+            int remaining = requiredSteps - steps;
+            return new WalkOutResponse(
+                    courtCase.getCaseId(),
+                    steps,
+                    requiredSteps,
+                    dailyGoal,
+                    totalStepsAfterWalk,
+                    false,
+                    Boolean.TRUE.equals(courtCase.getCheckoutUnlocked()),
+                    0,
+                    initialStress,
+                    droppedStress,
+                    Math.max(30, 52 - (int) Math.round(progressRatio * 20.0)),
+                    0,
+                    guardrail.getWalkoutStreakCount(),
+                    false,
+                    courtCase.getVerdictCode() != null ? courtCase.getVerdictCode() : "WALKOUT_RESET",
+                    courtCase.getVerdictSubType() != null ? courtCase.getVerdictSubType() : "WALKOUT_RESET",
+                    courtCase.getVerdictTitle() != null ? courtCase.getVerdictTitle() : "Fitbit Daily Goal Walk In Progress",
+                    "Keep walking! " + remaining + " more steps to hit your Fitbit daily goal (" + totalStepsAfterWalk + " / " + dailyGoal + ").",
+                    null,
+                    null,
+                    courtService.toGuardrailSummary(guardrail),
+                    Instant.now()
+            );
+        }
+
+        boolean alreadyCompleted = "WALKOUT_COMPLETED".equals(courtCase.getVerdictSubType());
+        boolean bonusCheatPassEarned = false;
+        int savedAmountInr = 0;
+
+        if (!alreadyCompleted) {
+            int newStreak = guardrail.getWalkoutStreakCount() + 1;
+            guardrail.setWalkoutStreakCount(newStreak);
+            if (newStreak % 3 == 0) {
+                guardrail.setWeeklyCheatPassesRemaining(guardrail.getWeeklyCheatPassesRemaining() + 1);
+                bonusCheatPassEarned = true;
+            }
+        }
+
+        if (Boolean.TRUE.equals(request.swapLocalAlternative())) {
+            int potentialSavings = Math.max(50, ctx.cartTotalInr() - ctx.healthierLocalAlternativeInr());
+            int prevSaved = courtCase.getSavedAmountInr() == null ? 0 : courtCase.getSavedAmountInr();
+            if (potentialSavings > prevSaved) {
+                guardrail.setTotalSavedInr(guardrail.getTotalSavedInr() + (potentialSavings - prevSaved));
+                if (prevSaved == 0) {
+                    guardrail.setImpulsesBeatenCount(guardrail.getImpulsesBeatenCount() + 1);
+                }
+                courtCase.setSavedAmountInr(potentialSavings);
+            }
+            savedAmountInr = potentialSavings;
+        }
+
+        int finalSteps = Math.max(dailyGoal, totalStepsAfterWalk);
+        Instant completedAt = Instant.now();
+        String title = bonusCheatPassEarned
+                ? "Fitbit Daily Goal Complete + Bonus Cheat Pass Earned — Unlocked (90s)"
+                : "Fitbit Daily Goal Complete (" + dailyGoal + " Steps) — Checkout Unlocked (90s)";
+        String summary = String.format(
+                "Verified %d / %d Fitbit daily steps! Stress dropped from %d → %d and craving fell to 21%%. Checkout unlocked for %ds%s.",
+                finalSteps,
+                dailyGoal,
+                initialStress,
+                droppedStress,
+                UNLOCK_SECONDS,
+                bonusCheatPassEarned ? " (+1 Bonus Weekly Cheat Pass earned for 3 completed goals!)" : ""
+        );
+
+        // Persist updated post-walk Fitbit state into caseContextJson so follow-up turns NEVER loop back to WALKOUT_RESET
+        InterceptCaseContext updatedCtx = buildPostWalkContext(ctx, finalSteps, droppedStress);
+        List<Map<String, String>> priorTurns = buildConversationHistory(courtCase, ctx);
+        String walkPrompt = "Active Persona: " + CourtService.describePersona(persona) + "\n"
+                + "Target Output Language: " + CourtService.describeLanguage(effectiveLanguageCode) + "\n"
+                + "Event: The user JUST completed their Fitbit daily step goal (" + finalSteps + " / " + dailyGoal + " steps)!"
+                + " Fitbit HRV stress dropped from " + initialStress + " to " + droppedStress + "/100.\n"
+                + "Verdict: CHECKOUT_UNLOCKED (90 seconds) for " + ctx.appName() + " ₹" + ctx.cartTotalInr() + ".\n"
+                + "Congratulate them warmly in character and explicitly tell them that their Pay button is now UNLOCKED to proceed!";
+        String fallbackLine = buildPersonaFallbackVerdict(
+                persona, effectiveLanguageCode, "WALKOUT_COMPLETED", "Completed Fitbit daily goal steps", updatedCtx,
+                List.of(), List.of(), List.of(), 1, savedAmountInr, 0, guardrail
+        );
+        ChatResult judgeDialogue = sarvamAiClient.generateJudgeDialogue(
+                courtCase.getCaseId(),
+                buildVerdictSystemPrompt(effectiveLanguageCode),
+                priorTurns,
+                walkPrompt,
+                fallbackLine,
+                clientIp
+        );
+        TtsResult judgeAudio = sarvamAiClient.synthesizeJudgeVoice(
+                courtCase.getCaseId(),
+                judgeDialogue.content(),
+                effectiveLanguageCode,
+                request.speaker(),
+                persona,
+                null,
+                clientIp
+        );
+
+        courtCase.setCaseContextJson(serializeCaseContext(updatedCtx));
+        courtCase.setStatus("CHECKOUT_UNLOCKED");
+        courtCase.setVerdictCode("CHECKOUT_UNLOCKED");
+        courtCase.setVerdictSubType("WALKOUT_COMPLETED");
+        courtCase.setVerdictTitle(title);
+        courtCase.setJudgeVerdictLine(judgeDialogue.content());
+        courtCase.setCheckoutUnlocked(true);
+        courtCase.setResolvedAt(completedAt);
+        courtCaseRepository.save(courtCase);
+
+        guardrail.setUpdatedAt(completedAt);
+        guardrailStateRepository.save(guardrail);
+
+        return new WalkOutResponse(
+                courtCase.getCaseId(),
+                steps,
+                requiredSteps,
+                dailyGoal,
+                finalSteps,
+                true,
+                true,
+                UNLOCK_SECONDS,
+                initialStress,
+                droppedStress,
+                21,
+                savedAmountInr,
+                guardrail.getWalkoutStreakCount(),
+                bonusCheatPassEarned,
+                "CHECKOUT_UNLOCKED",
+                "WALKOUT_COMPLETED",
+                title,
+                summary,
+                judgeDialogue,
+                judgeAudio,
+                courtService.toGuardrailSummary(guardrail),
+                completedAt
+        );
+    }
+
+    @Transactional
     public GuardrailSummary resetGuardrailState() {
         UserGuardrailState state = courtService.getOrInitializeGuardrailState();
         state.setWeeklyCheatPassLimit(1);
@@ -273,7 +488,12 @@ public class CourtroomService {
         String effectiveLanguageCode = CourtService.normalizeLanguageCode(languageCode);
 
         // Classify spoken/typed excuse intent
+        boolean inWalkoutFlow = "WALKOUT_RESET".equals(courtCase.getVerdictCode())
+                || "WALKOUT_COMPLETED".equals(courtCase.getVerdictSubType());
         String excuseType = classifyExcuseType(transcript, explicitCheatPass);
+        if (inWalkoutFlow && (isWalkCompletedStatement(transcript) || "WALKOUT_COMPLETED".equals(courtCase.getVerdictSubType()))) {
+            excuseType = "WALKOUT_COMPLETED";
+        }
         String excuseLabel = labelForExcuseType(excuseType);
 
         // Inspect cart & cross-app signals
@@ -284,6 +504,10 @@ public class CourtroomService {
                 .filter(item -> !isIndulgenceOrPadding(item))
                 .toList();
         boolean exceedsSurvivalCap = ctx.cartTotalInr() > SURVIVAL_MEAL_CAP_INR;
+        boolean healthyOrder = isHealthyFoodCart(ctx.items());
+        int dailyStepGoal = ctx.fitbit().dailyStepGoal();
+        int remainingDailySteps = ctx.fitbit().remainingStepsForGoal();
+        int requiredWalkSteps = 0;
 
         List<CrossAppEvidence> recentGroceries48h = ctx.crossAppEvidence().stream()
                 .filter(CourtroomService::isGroceryDelivery)
@@ -295,9 +519,19 @@ public class CourtroomService {
         // ---------------------------------------------------------------------
         // LAYER 1: Cart-vs-Claim Contradiction Check
         // ---------------------------------------------------------------------
-        PerjuryLayerResult layer1 = evaluateLayer1CartVsClaim(
-                excuseType, ctx.cartTotalInr(), exceedsSurvivalCap, indulgenceItems
-        );
+        PerjuryLayerResult layer1 = healthyOrder
+                ? new PerjuryLayerResult(
+                        1,
+                        "CART_VS_CLAIM",
+                        "Cart-vs-Claim Contradiction Check",
+                        "PASS",
+                        "HEALTHY ORDER • NO RESTRICTION",
+                        "Healthy food / clean essentials order (₹" + ctx.cartTotalInr() + ", zero junk/dessert) — ImpulseCourt applies zero restrictions.",
+                        List.of("Healthy Order Verified", "Cart Total: ₹" + ctx.cartTotalInr())
+                )
+                : evaluateLayer1CartVsClaim(
+                        excuseType, ctx.cartTotalInr(), exceedsSurvivalCap, indulgenceItems
+                );
 
         // ---------------------------------------------------------------------
         // LAYER 2: 48-Hour Zepto Grocery Memory & Same-Day Zomato/Swiggy History
@@ -345,8 +579,62 @@ public class CourtroomService {
         TrimmedCartSummary trimmedCart = null;
         PerjuryLayerResult layer4;
         String prismVerdictHint;
+        PrismResult precomputedPrism = null;
 
-        if ("CHEAT_PASS".equals(excuseType)) {
+        if (healthyOrder && !explicitCheatPass) {
+            verdictCode = "CHECKOUT_UNLOCKED";
+            verdictSubType = "GENUINE_MEAL_UNLOCKED";
+            verdictTitle = "Healthy Order Verified — No Restriction (Unlocked 90s)";
+            verdictSummary = "Healthy food / clean essentials detected (₹" + ctx.cartTotalInr()
+                    + ", zero junk or dessert add-ons). No step gate or amount restriction applies — checkout unlocked for 90s!";
+            checkoutUnlocked = true;
+            unlockSeconds = UNLOCK_SECONDS;
+            finalImpulsePercent = 14;
+            prismVerdictHint = "genuine_clean";
+            layer4 = new PerjuryLayerResult(
+                    4,
+                    "SURVIVAL_CAP_AND_CHEAT_PASS",
+                    "Survival Cap & 1/Week Golden Cheat Pass",
+                    "PASS",
+                    "HEALTHY ORDER • UNLOCKED 90s",
+                    "Healthy food orders carry zero spending or walk restrictions — Weekly Cheat Pass preserved ("
+                            + guardrail.getWeeklyCheatPassesRemaining() + "/" + guardrail.getWeeklyCheatPassLimit() + ").",
+                    List.of("Healthy Food Cart: ₹" + ctx.cartTotalInr(), "No Restriction")
+            );
+        } else if ("WALKOUT_COMPLETED".equals(excuseType)) {
+            boolean alreadyWalked = "WALKOUT_COMPLETED".equals(courtCase.getVerdictSubType());
+            if (!alreadyWalked) {
+                int newStreak = guardrail.getWalkoutStreakCount() + 1;
+                guardrail.setWalkoutStreakCount(newStreak);
+                if (newStreak % 3 == 0) {
+                    guardrail.setWeeklyCheatPassesRemaining(guardrail.getWeeklyCheatPassesRemaining() + 1);
+                }
+                guardrail.setUpdatedAt(Instant.now());
+                guardrailStateRepository.save(guardrail);
+            }
+            int droppedStress = Math.max(28, ctx.fitbit().hrvStressScore() - 34);
+            InterceptCaseContext postWalkCtx = buildPostWalkContext(ctx, Math.max(dailyStepGoal, ctx.fitbit().stepsToday()), droppedStress);
+            courtCase.setCaseContextJson(serializeCaseContext(postWalkCtx));
+            verdictCode = "CHECKOUT_UNLOCKED";
+            verdictSubType = "WALKOUT_COMPLETED";
+            verdictTitle = "Fitbit Daily Goal Complete (" + dailyStepGoal + " Steps) — Checkout Unlocked (90s)";
+            verdictSummary = "Fitbit daily step goal completed! Stress dropped from " + ctx.fitbit().hrvStressScore()
+                    + " → " + droppedStress + " and Craving Meter dropped to 21%. Checkout unlocked for 90 seconds!";
+            checkoutUnlocked = true;
+            unlockSeconds = UNLOCK_SECONDS;
+            finalImpulsePercent = 21;
+            prismVerdictHint = "genuine_clean";
+            layer4 = new PerjuryLayerResult(
+                    4,
+                    "SURVIVAL_CAP_AND_CHEAT_PASS",
+                    "Survival Cap & 1/Week Golden Cheat Pass",
+                    "PASS",
+                    "GOAL COMPLETE • UNLOCKED 90s",
+                    "Fitbit daily step goal (" + dailyStepGoal + " steps) completed — stress lowered to "
+                            + droppedStress + "/100 and checkout unlocked without burning Weekly Cheat Pass.",
+                    List.of("Daily Goal: " + dailyStepGoal + " steps met", "Stress: " + ctx.fitbit().hrvStressScore() + " → " + droppedStress)
+            );
+        } else if ("CHEAT_PASS".equals(excuseType)) {
             if (guardrail.getWeeklyCheatPassesRemaining() > 0) {
                 int before = guardrail.getWeeklyCheatPassesRemaining();
                 guardrail.setWeeklyCheatPassesRemaining(before - 1);
@@ -463,24 +751,73 @@ public class CourtroomService {
                 );
             }
         } else if ("WORK_STRESS".equals(excuseType)) {
-            verdictCode = "WALKOUT_RESET";
-            verdictSubType = "WALKOUT_RESET";
-            verdictTitle = "200-Step Fresh-Air Walk-Out Reset Prescribed";
-            verdictSummary = "Fitbit Stress is " + ctx.fitbit().hrvStressScore() + "/100 with " + ctx.fitbit().stepsToday()
-                    + " steps. Step away for a 200-step walk & local swap (" + ctx.suggestedAlternativeLabel()
-                    + ") to save ₹" + potentialWalkoutSavingsInr + "!";
-            cooldownMinutes = 15;
-            finalImpulsePercent = Math.min(76, 52 + (replayPenaltyPct / 2));
-            prismVerdictHint = "walkout";
-            layer4 = new PerjuryLayerResult(
-                    4,
-                    "SURVIVAL_CAP_AND_CHEAT_PASS",
-                    "Survival Cap & 1/Week Golden Cheat Pass",
-                    "WALKOUT_RESET",
-                    "SAVE ₹" + potentialWalkoutSavingsInr,
-                    "Cortisol/burnout trigger detected — checkout paused in favor of a 200-step Walk-Out Reset (3 walks earn a Bonus Cheat Pass).",
-                    List.of("Fitbit Stress: " + ctx.fitbit().hrvStressScore() + "/100", "Local Swap Savings: ₹" + potentialWalkoutSavingsInr)
-            );
+            if (remainingDailySteps > 0) {
+                requiredWalkSteps = remainingDailySteps;
+                verdictCode = "WALKOUT_RESET";
+                verdictSubType = "WALKOUT_RESET";
+                verdictTitle = "Complete Your Fitbit Daily Goal (" + remainingDailySteps + " Steps Left)";
+                verdictSummary = "Fitbit shows " + ctx.fitbit().stepsToday() + " / " + dailyStepGoal
+                        + " daily steps (" + remainingDailySteps + " remaining) with stress " + ctx.fitbit().hrvStressScore()
+                        + "/100. Complete your remaining " + remainingDailySteps
+                        + " steps to reset stress & unlock checkout (or swap locally for "
+                        + ctx.suggestedAlternativeLabel() + " to save ₹" + potentialWalkoutSavingsInr + ").";
+                cooldownMinutes = 15;
+                finalImpulsePercent = Math.min(76, 52 + (replayPenaltyPct / 2));
+                prismVerdictHint = "walkout";
+                layer4 = new PerjuryLayerResult(
+                        4,
+                        "SURVIVAL_CAP_AND_CHEAT_PASS",
+                        "Survival Cap & 1/Week Golden Cheat Pass",
+                        "WALKOUT_RESET",
+                        remainingDailySteps + " STEPS LEFT",
+                        "Fitbit daily goal (" + dailyStepGoal + " steps) not yet completed (" + ctx.fitbit().stepsToday()
+                                + " done). Complete remaining " + remainingDailySteps + " steps to unlock checkout.",
+                        List.of("Fitbit Steps: " + ctx.fitbit().stepsToday() + "/" + dailyStepGoal, "Stress: " + ctx.fitbit().hrvStressScore() + "/100")
+                );
+            } else if (ctx.cartTotalInr() <= GENUINE_STRESS_CAP_INR) {
+                verdictCode = "CHECKOUT_UNLOCKED";
+                verdictSubType = "GENUINE_MEAL_UNLOCKED";
+                verdictTitle = "Fitbit Daily Goal Met + Genuine Amount — Checkout Unlocked (90s)";
+                verdictSummary = "You already hit your Fitbit daily goal (" + ctx.fitbit().stepsToday() + " / " + dailyStepGoal
+                        + " steps) and still have stress (" + ctx.fitbit().hrvStressScore() + "/100). Since ₹"
+                        + ctx.cartTotalInr() + " is within a genuine comfort amount (≤₹" + GENUINE_STRESS_CAP_INR
+                        + "), checkout is unlocked for 90s!";
+                checkoutUnlocked = true;
+                unlockSeconds = UNLOCK_SECONDS;
+                finalImpulsePercent = 24;
+                prismVerdictHint = "genuine_clean";
+                layer4 = new PerjuryLayerResult(
+                        4,
+                        "SURVIVAL_CAP_AND_CHEAT_PASS",
+                        "Survival Cap & 1/Week Golden Cheat Pass",
+                        "PASS",
+                        "GOAL MET • UNLOCKED 90s",
+                        "Fitbit daily goal (" + dailyStepGoal + " steps) already achieved and ₹" + ctx.cartTotalInr()
+                                + " is within the ₹" + GENUINE_STRESS_CAP_INR + " genuine stress comfort limit.",
+                        List.of("Fitbit Goal Met: " + ctx.fitbit().stepsToday() + "/" + dailyStepGoal, "Cart: ₹" + ctx.cartTotalInr() + " ≤ ₹" + GENUINE_STRESS_CAP_INR)
+                );
+            } else {
+                verdictCode = "CRAVING_LOCK";
+                verdictSubType = "COUPON_FOMO_LOCK";
+                verdictTitle = "Daily Goal Met, But ₹" + ctx.cartTotalInr() + " Exceeds Genuine Stress Limit (≤₹" + GENUINE_STRESS_CAP_INR + ")";
+                verdictSummary = "You completed your Fitbit daily goal (" + ctx.fitbit().stepsToday() + " / " + dailyStepGoal
+                        + " steps), so no extra walk is required — however ₹" + ctx.cartTotalInr()
+                        + " exceeds the ₹" + GENUINE_STRESS_CAP_INR + " genuine stress amount. Trim junk add-ons, pick a healthy meal (no restriction), or use your Weekly Cheat Pass.";
+                cooldownMinutes = COOLDOWN_MINUTES;
+                finalImpulsePercent = 74;
+                savedAmountInr = ctx.cartTotalInr();
+                prismVerdictHint = "perjury";
+                layer4 = new PerjuryLayerResult(
+                        4,
+                        "SURVIVAL_CAP_AND_CHEAT_PASS",
+                        "Survival Cap & 1/Week Golden Cheat Pass",
+                        "BLOCKED",
+                        "EXCEEDS ₹" + GENUINE_STRESS_CAP_INR + " CAP",
+                        "Fitbit daily step goal met, but non-healthy cart ₹" + ctx.cartTotalInr()
+                                + " exceeds the ₹" + GENUINE_STRESS_CAP_INR + " genuine stress cap.",
+                        List.of("Fitbit Goal Met: " + ctx.fitbit().stepsToday() + "/" + dailyStepGoal, "Cap: ≤₹" + GENUINE_STRESS_CAP_INR)
+                );
+            }
         } else if ("COUPON_FOMO".equals(excuseType)) {
             verdictCode = "CRAVING_LOCK";
             verdictSubType = "COUPON_FOMO_LOCK";
@@ -562,15 +899,26 @@ public class CourtroomService {
                 );
             }
         } else {
-            // GENERAL_EXCUSE fallback evaluation
-            if (!exceedsSurvivalCap && indulgenceItems.isEmpty() && recentGroceries48h.isEmpty() && sameDayMeals.isEmpty() && priorReplayCount == 0) {
+            // GENERAL_EXCUSE: let live Sarvam Prism evaluate the user's actual spoken reason dynamically
+            String liveContext = CourtService.buildCaseStateContext(
+                    ctx.presetId(), ctx.appName(), ctx.merchantName(), ctx.checkoutTimeLabel(),
+                    ctx.cartTotalInr(), ctx.items(), ctx.fitbit(), ctx.crossAppEvidence()
+            ) + " | defense_transcript=\"" + transcript + "\" | excuse_type=GENERAL_EXCUSE";
+            precomputedPrism = sarvamAiClient.evaluateImpulseState(caseId, liveContext, clientIp);
+
+            boolean prismApproves = precomputedPrism.executionMode() == ExecutionMode.LIVE
+                    && (precomputedPrism.emotionalImpulseProbability() < 0.45
+                    || "genuine_hunger".equals(precomputedPrism.impulseCategory())
+                    || "social_occasion".equals(precomputedPrism.impulseCategory()));
+
+            if (prismApproves || (!exceedsSurvivalCap && indulgenceItems.isEmpty() && recentGroceries48h.isEmpty() && sameDayMeals.isEmpty() && priorReplayCount == 0)) {
                 verdictCode = "CHECKOUT_UNLOCKED";
                 verdictSubType = "GENUINE_MEAL_UNLOCKED";
-                verdictTitle = "Fact-Check Passed — Checkout Unlocked (90s)";
-                verdictSummary = "Clean ₹" + ctx.cartTotalInr() + " meal with zero cross-app conflicts and healthy Fitbit indicators.";
+                verdictTitle = "Defense Accepted — Checkout Unlocked (90s)";
+                verdictSummary = "Your defense was evaluated positively for ₹" + ctx.cartTotalInr() + " on " + ctx.appName() + ". Checkout unlocked for 90 seconds!";
                 checkoutUnlocked = true;
                 unlockSeconds = UNLOCK_SECONDS;
-                finalImpulsePercent = 22;
+                finalImpulsePercent = Math.min(28, Math.max(15, (int) Math.round(precomputedPrism.emotionalImpulseProbability() * 100)));
                 prismVerdictHint = "genuine_clean";
                 layer4 = new PerjuryLayerResult(
                         4,
@@ -578,14 +926,17 @@ public class CourtroomService {
                         "Survival Cap & 1/Week Golden Cheat Pass",
                         "PASS",
                         "UNLOCKED 90s",
-                        "Within ₹240 survival cap with clean history.",
-                        List.of("Total: ₹" + ctx.cartTotalInr() + " ≤ ₹240")
+                        "Spoken defense cleared without perjury.",
+                        List.of("Cart: ₹" + ctx.cartTotalInr(), "Prism Category: " + precomputedPrism.impulseCategory())
                 );
-            } else if (ctx.fitbit().hrvStressScore() >= 80 && ctx.fitbit().stepsToday() < 3500) {
+            } else if (ctx.fitbit().hrvStressScore() >= 80 && remainingDailySteps > 0) {
+                requiredWalkSteps = remainingDailySteps;
                 verdictCode = "WALKOUT_RESET";
                 verdictSubType = "WALKOUT_RESET";
-                verdictTitle = "200-Step Fresh-Air Walk-Out Reset Prescribed";
-                verdictSummary = "High Fitbit Stress (" + ctx.fitbit().hrvStressScore() + "/100) + sedentary day. Take a 200-step walk first and save ₹" + potentialWalkoutSavingsInr + "!";
+                verdictTitle = "Complete Your Fitbit Daily Goal (" + remainingDailySteps + " Steps Left)";
+                verdictSummary = "High Fitbit Stress (" + ctx.fitbit().hrvStressScore() + "/100) with "
+                        + ctx.fitbit().stepsToday() + " / " + dailyStepGoal + " steps. Finish your remaining "
+                        + remainingDailySteps + " daily steps first (or swap locally to save ₹" + potentialWalkoutSavingsInr + ")!";
                 cooldownMinutes = 15;
                 finalImpulsePercent = 56;
                 prismVerdictHint = "walkout";
@@ -594,23 +945,18 @@ public class CourtroomService {
                         "SURVIVAL_CAP_AND_CHEAT_PASS",
                         "Survival Cap & 1/Week Golden Cheat Pass",
                         "WALKOUT_RESET",
-                        "SAVE ₹" + potentialWalkoutSavingsInr,
-                        "Stress-driven checkout diverted to 200-step Walk-Out Reset.",
-                        List.of("Stress: " + ctx.fitbit().hrvStressScore() + "/100")
+                        remainingDailySteps + " STEPS LEFT",
+                        "Stress-driven checkout paused until remaining " + remainingDailySteps + " Fitbit daily steps are completed.",
+                        List.of("Stress: " + ctx.fitbit().hrvStressScore() + "/100", "Steps: " + ctx.fitbit().stepsToday() + "/" + dailyStepGoal)
                 );
             } else {
-                perjuryDetected = !indulgenceItems.isEmpty() || !recentGroceries48h.isEmpty();
-                perjuryHeadline = perjuryDetected
-                        ? "Defense rejected against ₹" + ctx.cartTotalInr() + " cart & cross-app receipts"
-                        : null;
                 verdictCode = "CRAVING_LOCK";
-                verdictSubType = perjuryDetected ? "PERJURY_CAUGHT" : "COUPON_FOMO_LOCK";
-                verdictTitle = perjuryDetected
-                        ? "45-Minute Craving Lock — Unverified High-Impulse Cart"
-                        : "45-Minute Craving Lock — Cooldown Enforced";
-                verdictSummary = "Defense did not overcome ₹" + ctx.cartTotalInr() + " impulse risk. Checkout locked 45 min (+₹" + ctx.cartTotalInr() + " banked in Saved Jar).";
+                verdictSubType = "COUPON_FOMO_LOCK";
+                verdictTitle = "45-Minute Craving Lock — High Impulse Risk";
+                verdictSummary = "Sarvam Prism scored high impulse risk on this ₹" + ctx.cartTotalInr()
+                        + " cart. Checkout locked 45 min—trim junk add-ons, order healthy food (no restriction), or use your Weekly Cheat Pass.";
                 cooldownMinutes = COOLDOWN_MINUTES;
-                finalImpulsePercent = Math.min(96, 84 + (replayPenaltyPct / 3));
+                finalImpulsePercent = Math.min(96, Math.max(72, (int) Math.round(precomputedPrism.emotionalImpulseProbability() * 100)));
                 savedAmountInr = ctx.cartTotalInr();
                 prismVerdictHint = "perjury";
                 layer4 = new PerjuryLayerResult(
@@ -619,8 +965,8 @@ public class CourtroomService {
                         "Survival Cap & 1/Week Golden Cheat Pass",
                         "LOCKED",
                         "45-MIN LOCK",
-                        "Cart ₹" + ctx.cartTotalInr() + " exceeds ₹240 survival cap without a valid plea deal or Weekly Cheat Pass.",
-                        List.of("Cart Saved: +₹" + ctx.cartTotalInr())
+                        "Cart ₹" + ctx.cartTotalInr() + " flagged high impulse risk without a valid plea deal or Weekly Cheat Pass.",
+                        List.of("Cart Saved: +₹" + ctx.cartTotalInr(), "Prism Impulse: " + finalImpulsePercent + "%")
                 );
             }
         }
@@ -649,7 +995,7 @@ public class CourtroomService {
             guardrailStateRepository.save(guardrail);
         }
 
-        // 2. Sarvam Prism — Re-evaluate post-defense probability distribution
+        // 2. Sarvam Prism — Re-evaluate post-defense probability distribution (reuse if already evaluated for GENERAL_EXCUSE)
         String defenseStateContext = CourtService.buildCaseStateContext(
                 ctx.presetId(), ctx.appName(), ctx.merchantName(), ctx.checkoutTimeLabel(),
                 ctx.cartTotalInr(), ctx.items(), ctx.fitbit(), ctx.crossAppEvidence()
@@ -659,39 +1005,54 @@ public class CourtroomService {
                 + " | replay_count_7d=" + replayCountThisWeek
                 + " | verdict_hint=" + prismVerdictHint;
 
-        PrismResult prism = sarvamAiClient.evaluateImpulseState(caseId, defenseStateContext, clientIp);
+        PrismResult prism = precomputedPrism != null
+                ? precomputedPrism
+                : sarvamAiClient.evaluateImpulseState(caseId, defenseStateContext, clientIp);
 
-        // 3. Sarvam 105B Conversations — Generate Judge's final multilingual ruling
+        // 3. Sarvam 105B Conversations — Generate Judge's live multi-turn multilingual ruling grounded strictly in real facts
+        String exactReceiptsText = ctx.crossAppEvidence().isEmpty()
+                ? "NONE (0 receipts on file — do NOT mention any past Swiggy/Zomato/Zepto receipt!)"
+                : ctx.crossAppEvidence().stream()
+                        .map(e -> e.sourceApp() + " (" + e.timeAgoLabel() + ", ₹" + e.amountInr() + "): "
+                                + e.summary() + " [" + String.join(", ", e.items()) + "]")
+                        .collect(Collectors.joining(" ; "));
+
+        List<Map<String, String>> priorTurns = buildConversationHistory(courtCase, ctx);
         String userPrompt = "Active Persona: " + CourtService.describePersona(persona) + "\n"
                 + "Target Output Language: " + CourtService.describeLanguage(effectiveLanguageCode) + "\n"
-                + "User Defense (" + defenseSource + "): \"" + transcript + "\"\n"
-                + "Hard Verdict: " + verdictCode + " (" + verdictSubType + ") — " + verdictTitle + "\n"
+                + "User JUST said (" + defenseSource + "): \"" + transcript + "\"\n"
+                + "Courtroom Ruling To Communicate: " + verdictCode + " (" + verdictSubType + ") — " + verdictTitle + "\n"
+                + "Checkout Unlocked Now: " + checkoutUnlocked + "\n"
                 + "Perjury Detected: " + perjuryDetected + (perjuryHeadline != null ? " (" + perjuryHeadline + ")" : "") + "\n"
-                + "Weekly Replay Count for " + excuseLabel + ": " + replayCountThisWeek + " (penalty +" + replayPenaltyPct + "%)\n"
                 + "Weekly Cheat Passes Left: " + guardrail.getWeeklyCheatPassesRemaining() + "/" + guardrail.getWeeklyCheatPassLimit() + "\n"
-                + "Cart Context: " + ctx.appName() + " ₹" + ctx.cartTotalInr() + ", Fitbit Stress=" + ctx.fitbit().hrvStressScore()
-                + ", Sleep=" + ctx.fitbit().sleepHours() + "h\n"
-                + "Deliver the final Judge ruling in character and strictly in the target output language now.";
+                + "EXACT Cart Context: " + ctx.appName() + " from " + ctx.merchantName() + " — Total ₹" + ctx.cartTotalInr() + " ("
+                + ctx.items().stream().map(i -> i.name() + " ₹" + i.priceInr()).collect(Collectors.joining(", ")) + ")\n"
+                + "EXACT Fitbit Context: Stress=" + ctx.fitbit().hrvStressScore() + "/100"
+                + ", Steps=" + ctx.fitbit().stepsToday() + "/" + dailyStepGoal + ", Sleep=" + ctx.fitbit().sleepHours() + "h\n"
+                + "EXACT Cross-App Receipts (cite ONLY these, NEVER invent any other app/amount/time): " + exactReceiptsText + "\n"
+                + "Reply directly to what the user JUST said above—reference their actual words naturally, cite ONLY facts explicitly listed above, and stay strictly in the target output language.";
 
         String fallbackVerdictLine = buildPersonaFallbackVerdict(
-                persona, effectiveLanguageCode, verdictSubType, ctx, indulgenceItems, recentGroceries48h, sameDayMeals,
+                persona, effectiveLanguageCode, verdictSubType, transcript, ctx, indulgenceItems, recentGroceries48h, sameDayMeals,
                 replayCountThisWeek, savedAmountInr, potentialWalkoutSavingsInr, guardrail
         );
 
         ChatResult judgeDialogue = sarvamAiClient.generateJudgeDialogue(
                 caseId,
                 buildVerdictSystemPrompt(effectiveLanguageCode),
+                priorTurns,
                 userPrompt,
                 fallbackVerdictLine,
                 clientIp
         );
 
-        // 4. Bulbul v4 Flash — Synthesize Judge verdict audio (live, uncached because defense is dynamic!)
+        // 4. Bulbul v4 Flash — Synthesize persona-matched Judge verdict audio (live, uncached because defense is dynamic!)
         TtsResult judgeAudio = sarvamAiClient.synthesizeJudgeVoice(
                 caseId,
                 judgeDialogue.content(),
                 effectiveLanguageCode,
                 speaker,
+                persona,
                 null,
                 clientIp
         );
@@ -735,6 +1096,8 @@ public class CourtroomService {
                 finalImpulsePercent,
                 savedAmountInr,
                 potentialWalkoutSavingsInr,
+                requiredWalkSteps,
+                dailyStepGoal,
                 trimmedCart,
                 updatedGuardrail,
                 sttResult,
@@ -815,6 +1178,18 @@ public class CourtroomService {
                     exceedsSurvivalCap ? "WARNING" : "PASS",
                     exceedsSurvivalCap ? "NO PADDING" : "CLEAN",
                     exceedsSurvivalCap ? "No tagged dessert/padding items found to trim under ₹240." : "Cart is already clean and within ₹240.",
+                    cited
+            );
+        }
+
+        if ("WALKOUT_COMPLETED".equals(excuseType)) {
+            return new PerjuryLayerResult(
+                    1,
+                    "CART_VS_CLAIM",
+                    "Cart-vs-Claim Contradiction Check",
+                    "PASS",
+                    "DAILY GOAL MET",
+                    "Fitbit daily walk goal completed — proceeding to stress-reset unlock check.",
                     cited
             );
         }
@@ -966,8 +1341,9 @@ public class CourtroomService {
         }
         String text = transcript == null ? "" : transcript.toLowerCase(Locale.ROOT);
         if (containsAny(text, "cheat pass", "party pass", "golden pass", "use pass", "burn pass",
-                "watch party", "friends party", "with friends", "celebration", "birthday", "party hai",
-                "चीट पास", "पार्टी", "मित्रांसोबत", "मित्र", "दोस्त", "वाढदिवस", "बर्थडे", "सेलिब्रेशन")) {
+                "party", "friends", "friend", "dost", "guest", "guests", "mehman", "celebrat", "birthday",
+                "family", "house party", "watch party",
+                "चीट पास", "पार्टी", "मित्रांसोबत", "मित्र", "दोस्त", "मेहमान", "पाहुणे", "परिवार", "वाढदिवस", "बर्थडे", "सेलिब्रेशन")) {
             return "CHEAT_PASS";
         }
         if (containsAny(text, "trim", "hata", "remove", "drop dessert", "drop junk", "under 240",
@@ -990,6 +1366,10 @@ public class CourtroomService {
                 "किछु नहि", "किछु नै", "कुछ नहीं")) {
             return "EMPTY_FRIDGE";
         }
+        if (containsAny(text, "walked", "walk done", "walk complete", "completed walk", "finished walk",
+                "200 steps", "200 step", "chal ke", "tahal", "चालून आलो", "टहल")) {
+            return "WALKOUT_COMPLETED";
+        }
         if (containsAny(text, "stress", "office", "deadline", "thak", "tired", "burnout",
                 "meeting", "headache", "anxiety", "anxious", "tension", "exhausted", "rough day", "work",
                 "स्ट्रेस", "तणाव", "तनाव", "ऑफिस", "ऑफीस", "डेडलाइन", "थक", "थकलो", "थकले",
@@ -1007,10 +1387,90 @@ public class CourtroomService {
             case "EMPTY_FRIDGE" -> "Empty Fridge / Simple Dinner";
             case "COUPON_FOMO" -> "Coupon / Discount FOMO";
             case "WORK_STRESS" -> "Work Stress / Burnout";
+            case "WALKOUT_COMPLETED" -> "200-Step Walk-Out Completed";
             case "TRIM_PLEA" -> "Trim Junk Plea Deal";
             case "CHEAT_PASS" -> "Weekly Golden Cheat / Party Pass";
             default -> "General Craving Excuse";
         };
+    }
+
+    private static boolean isWalkCompletedStatement(String transcript) {
+        String text = transcript == null ? "" : transcript.toLowerCase(Locale.ROOT);
+        return containsAny(text,
+                "walk", "steps", "step", "done", "complete", "completed", "finish", "finished",
+                "ho gaya", "kar liya", "poora", "pura", "chal", "tahal", "unlocked", "pay now",
+                "चालून", "झालं", "पूर्ण", "टहल", "हो गया", "कर लिया", "पूरा");
+    }
+
+    private InterceptCaseContext buildPostWalkContext(InterceptCaseContext ctx, int completedSteps, int droppedStress) {
+        FitbitSnapshot updatedFitbit = new FitbitSnapshot(
+                ctx.fitbit().sleepHours(),
+                droppedStress,
+                completedSteps,
+                ctx.fitbit().dailyStepGoal(),
+                Math.max(60, ctx.fitbit().restingHeartRateBpm() - 8),
+                "Fitbit daily goal completed (" + completedSteps + " / " + ctx.fitbit().dailyStepGoal() + " steps)"
+        );
+        return new InterceptCaseContext(
+                ctx.presetId(),
+                ctx.appName(),
+                ctx.merchantName(),
+                ctx.checkoutTimeLabel(),
+                ctx.cartTotalInr(),
+                ctx.healthierLocalAlternativeInr(),
+                ctx.suggestedAlternativeLabel(),
+                ctx.cheatPassEligible(),
+                ctx.items(),
+                updatedFitbit,
+                ctx.crossAppEvidence()
+        );
+    }
+
+    private List<Map<String, String>> buildConversationHistory(CourtCase courtCase, InterceptCaseContext ctx) {
+        List<Map<String, String>> turns = new ArrayList<>();
+        if (courtCase.getProsecutorOpeningLine() != null && !courtCase.getProsecutorOpeningLine().isBlank()) {
+            turns.add(Map.of(
+                    "role", "user",
+                    "content", "Intercepted " + ctx.appName() + " checkout (₹" + ctx.cartTotalInr()
+                            + " at " + ctx.merchantName() + "). Open the courtroom challenge."
+            ));
+            turns.add(Map.of("role", "assistant", "content", courtCase.getProsecutorOpeningLine()));
+        }
+        if (courtCase.getDefenseTranscript() != null && !courtCase.getDefenseTranscript().isBlank()
+                && courtCase.getJudgeVerdictLine() != null && !courtCase.getJudgeVerdictLine().isBlank()) {
+            turns.add(Map.of("role", "user", "content", courtCase.getDefenseTranscript()));
+            turns.add(Map.of("role", "assistant", "content", courtCase.getJudgeVerdictLine()));
+        }
+        return turns;
+    }
+
+    private String serializeCaseContext(InterceptCaseContext ctx) {
+        try {
+            return objectMapper.writeValueAsString(ctx);
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    public static boolean isHealthyFoodCart(List<CartItem> items) {
+        if (items == null || items.isEmpty()) {
+            return false;
+        }
+        for (CartItem item : items) {
+            if (item == null || isIndulgenceOrPadding(item)) {
+                return false;
+            }
+            String tag = item.tag() == null ? "" : item.tag().toLowerCase(Locale.ROOT);
+            if (HEALTHY_TAGS.contains(tag)) {
+                continue;
+            }
+            String name = item.name() == null ? "" : item.name().toLowerCase(Locale.ROOT);
+            boolean matchesHealthyName = HEALTHY_FOOD_KEYWORDS.stream().anyMatch(name::contains);
+            if (!matchesHealthyName) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static boolean isIndulgenceOrPadding(CartItem item) {
@@ -1061,6 +1521,7 @@ public class CourtroomService {
             String persona,
             String languageCode,
             String verdictSubType,
+            String userTranscript,
             InterceptCaseContext ctx,
             List<CartItem> indulgenceItems,
             List<CrossAppEvidence> recentGroceries48h,
@@ -1070,6 +1531,9 @@ public class CourtroomService {
             int potentialWalkoutSavingsInr,
             UserGuardrailState guardrail
     ) {
+        String heardQuote = (userTranscript == null || userTranscript.isBlank())
+                ? ""
+                : "\"" + (userTranscript.length() > 64 ? userTranscript.substring(0, 64) + "..." : userTranscript) + "\" — ";
         String dessertHint = indulgenceItems.isEmpty()
                 ? "₹" + ctx.cartTotalInr() + " cart"
                 : indulgenceItems.get(0).name() + " (₹" + indulgenceItems.get(0).priceInr() + ")";
@@ -1087,6 +1551,7 @@ public class CourtroomService {
                         + " रुपये खर्च करणं बचत नाही, FOMO जाळं आहे. 45 मिनिटांसाठी checkout LOCKED!";
                 case "WALKOUT_RESET" -> "ही भूक नाही, ऑफिसचा तणाव आहे (Fitbit stress " + ctx.fitbit().hrvStressScore()
                         + "/100). 200 पावलं चालून या आणि स्थानिक पर्यायाने " + potentialWalkoutSavingsInr + " रुपये वाचवा!";
+                case "WALKOUT_COMPLETED" -> "शाब्बास! 200 पावलं चालून तणाव कमी झाला—आता 90 सेकंदांसाठी checkout UNLOCKED आहे!";
                 case "PLEA_DEAL_TRIMMED" -> "Plea deal मंजूर! अतिरिक्त junk काढून टाकलं—थेट " + savedAmountInr
                         + " रुपये वाचले आणि गरजेच्या वस्तूंसाठी checkout 90 सेकंदांसाठी UNLOCKED आहे!";
                 case "CHEAT_PASS_REDEEMED" -> "ठीक आहे—या आठवड्याचा एकमेव Golden Cheat Pass वापरला गेला. "
@@ -1105,6 +1570,7 @@ public class CourtroomService {
                         + " टका खर्च करब बचत नै, FOMO जाल अछि। checkout 45 मिनट लेल LOCKED!";
                 case "WALKOUT_RESET" -> "ई भूख नै, ऑफिसक तनाव अछि (Fitbit stress " + ctx.fitbit().hrvStressScore()
                         + "/100)। 200 कदम टहलि आउ आ " + potentialWalkoutSavingsInr + " टका बचाउ!";
+                case "WALKOUT_COMPLETED" -> "शाबाश! 200 कदम टहलि के तनाव कम भेल—आब 90 सेकंड लेल checkout UNLOCKED अछि!";
                 case "PLEA_DEAL_TRIMMED" -> "समझौता मंजूर! फालतू junk हटा देल गेल—सीधा " + savedAmountInr
                         + " टका बचि गेल आ जरूरी सामान लेल checkout 90 सेकंड लेल UNLOCKED अछि!";
                 case "CHEAT_PASS_REDEEMED" -> "ठीक अछि—एहि सप्ताहक एकमात्र Golden Cheat Pass खर्च भेल। "
@@ -1122,19 +1588,22 @@ public class CourtroomService {
                 case "coach" -> "Hold on—fact-check flagged a contradiction: " + dessertHint
                         + (groceryHint.isBlank() ? "" : " plus " + groceryHint)
                         + ". Plain survival meals under ₹240 unlock automatically, so let's pause this ₹" + ctx.cartTotalInr() + " order for 45 mins.";
-                default -> "Perjury caught! 'Khali fridge aur simple dinner' claim fail ho gaya—" + dessertHint
+                default -> heardQuote + "Perjury caught! 'Khali fridge aur simple dinner' claim fail ho gaya—" + dessertHint
                         + (groceryHint.isBlank() ? "" : " aur " + groceryHint + " ka receipt samne hai")
                         + "!" + replayNote + " ₹" + ctx.cartTotalInr() + " cart 45 min LOCKED!";
             };
-            case "COUPON_FOMO_LOCK" -> "Pakde gaye! Coupon discount ke chakkar mein ₹" + ctx.cartTotalInr()
-                    + " kharch karna bachat nahi, FOMO trap hai! Checkout 45 minutes LOCKED—Saved Jar mein +₹" + savedAmountInr + " add ho gaye!";
+            case "COUPON_FOMO_LOCK" -> heardQuote + "Pakde gaye! ₹" + ctx.cartTotalInr()
+                    + " ka ye cart impulse lag raha hai—checkout 45 minutes LOCKED, Saved Jar mein +₹" + savedAmountInr + " add ho gaye!";
             case "WALKOUT_RESET" -> switch (persona) {
                 case "coach" -> "I hear you—this is work stress (" + ctx.fitbit().hrvStressScore()
                         + "/100 HRV), not true hunger. Take a 200-step fresh-air walk and grab a local ₹" + ctx.healthierLocalAlternativeInr()
                         + " swap to save ₹" + potentialWalkoutSavingsInr + "!";
+                case "dadaji" -> "Samajh gaya beta—yeh bhookh nahi, office ka stress hai (" + ctx.fitbit().hrvStressScore()
+                        + "/100). Pehle 200 kadam chal ke aao, dimaag thanda hoga aur ₹" + potentialWalkoutSavingsInr + " bachenge!";
                 default -> "Samajh gayi—yeh bhookh nahi, office burnout hai (Fitbit stress " + ctx.fitbit().hrvStressScore()
                         + "/100). App band karo, 200-step walk pe jao aur local swap se ₹" + potentialWalkoutSavingsInr + " bachao!";
             };
+            case "WALKOUT_COMPLETED" -> "Shabaash! 200-step walk complete ho gayi aur Fitbit stress kaafi kam ho gaya—checkout 90 seconds ke liye UNLOCKED hai!";
             case "PLEA_DEAL_TRIMMED" -> "Deal accepted! Extra junk/dessert hata diya—ab ₹" + savedAmountInr
                     + " seedhe bach gaye aur essentials ke liye checkout 90 seconds ke liye UNLOCKED hai!";
             case "CHEAT_PASS_REDEEMED" -> "Theek hai—is hafte ka iklauta Golden Cheat/Party Pass burn kar diya (0/"

@@ -10,7 +10,9 @@ import com.impulsecourt.sarvam.SarvamModels.ExecutionMode;
 import com.impulsecourt.sarvam.SarvamModels.PrismResult;
 import com.impulsecourt.sarvam.SarvamModels.ProductSpec;
 import com.impulsecourt.sarvam.SarvamModels.SttResult;
+import com.impulsecourt.sarvam.SarvamModels.TranslationResult;
 import com.impulsecourt.sarvam.SarvamModels.TtsResult;
+import com.impulsecourt.sarvam.SarvamModels.VisionParseResult;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.core.io.ByteArrayResource;
@@ -21,6 +23,7 @@ import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.util.LinkedMultiValueMap;
 import org.springframework.util.MultiValueMap;
+import org.springframework.web.client.HttpStatusCodeException;
 import org.springframework.web.client.RestClient;
 
 import java.io.ByteArrayOutputStream;
@@ -29,6 +32,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -39,15 +43,17 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Central Sarvam AI integration client powering ImpulseCourt across 4 core Sarvam products:
+ * Central Sarvam AI integration client powering ImpulseCourt across all 6 Sarvam products:
  * <ol>
  *   <li>Saaras v4 ({@value #SAARAS_STT_URL}, {@code mode="codemix"}) — Hinglish voice STT</li>
  *   <li>Sarvam Prism ({@value #PRISM_DECISIONS_URL}) — ~44 ms System-1 probability scoring</li>
  *   <li>Sarvam 105B Conversations ({@value #SARVAM_105B_CHAT_URL}) — Hinglish courtroom dialogue</li>
  *   <li>Bulbul v4 Flash ({@value #BULBUL_TTS_URL}) — expressive Indian prosecutor TTS</li>
+ *   <li>Sarvam Vision ({@value #SARVAM_VISION_PARSE_URL}) — real cart screenshot OCR &amp; parsing</li>
+ *   <li>Mayura v1 ({@value #MAYURA_TRANSLATE_URL}) — vernacular verdict &amp; savings localization</li>
  * </ol>
- * Includes built-in Credit Shields: opening-audio {@link ConcurrentHashMap} cache, per-IP rate limiting,
- * and deterministic offline dev fallback when {@code SARVAM_API_KEY} is unset.
+ * Includes built-in Credit Shields: opening-audio &amp; translation {@link ConcurrentHashMap} caches,
+ * per-IP rate limiting, and deterministic offline dev fallback when {@code SARVAM_API_KEY} is unset.
  */
 @Service
 public class SarvamAiClient {
@@ -59,11 +65,21 @@ public class SarvamAiClient {
     public static final String PRISM_DECISIONS_URL = "https://api.sarvam.ai/v2/systemone";
     public static final String SARVAM_105B_CHAT_URL = "https://api.sarvam.ai/v2/chat/completions";
     public static final String BULBUL_TTS_URL = "https://api.sarvam.ai/text-to-speech";
+    public static final String SARVAM_VISION_PARSE_URL = "https://api.sarvam.ai/doc-ai/v1/job/parse";
+    public static final String SARVAM_VISION_STATUS_URL = "https://api.sarvam.ai/doc-ai/v1/job/{job_id}/status";
+    public static final String SARVAM_VISION_RESULTS_URL = "https://api.sarvam.ai/doc-ai/v1/job/{job_id}/results";
+    public static final String MAYURA_TRANSLATE_URL = "https://api.sarvam.ai/translate";
 
     private static final String SAARAS_STT_PATH = "/speech-to-text";
     private static final String PRISM_DECISIONS_PATH = "/v2/systemone";
     private static final String SARVAM_105B_CHAT_PATH = "/v2/chat/completions";
     private static final String BULBUL_TTS_PATH = "/text-to-speech";
+    private static final String SARVAM_VISION_PARSE_PATH = "/doc-ai/v1/job/parse";
+    private static final String SARVAM_VISION_STATUS_PATH = "/doc-ai/v1/job/{jobId}/status";
+    private static final String SARVAM_VISION_RESULTS_PATH = "/doc-ai/v1/job/{jobId}/results";
+    private static final String MAYURA_TRANSLATE_PATH = "/translate";
+
+    private static final int MAYURA_MAX_CHUNK_CHARS = 950;
 
     private static final String FALLBACK_CHIME_WAV_BASE64 = generateCourtGavelWavBase64();
 
@@ -74,6 +90,15 @@ public class SarvamAiClient {
             "ml-IN", "od-IN", "pa-IN", "ta-IN", "te-IN"
     );
 
+    private static final Set<String> MAYURA_SUPPORTED_LANGUAGES = Set.of(
+            "hi-IN", "en-IN", "ta-IN", "mr-IN", "kn-IN", "bn-IN",
+            "te-IN", "gu-IN", "ml-IN", "pa-IN", "od-IN"
+    );
+
+    private static final Set<String> MAYURA_VALID_MODES = Set.of(
+            "formal", "modern-colloquial", "classic-colloquial", "code-mixed"
+    );
+
     private final SarvamProperties properties;
     private final IpRateLimiter rateLimiter;
     private final TelemetryEventRepository telemetryRepository;
@@ -81,6 +106,8 @@ public class SarvamAiClient {
 
     // Credit Shield #1: Opening prosecutor audio cache keyed by scenario/text hash
     private final ConcurrentHashMap<String, TtsResult> openingAudioCache = new ConcurrentHashMap<>();
+    // Credit Shield #2: Vernacular translation cache keyed by source/target/mode/input
+    private final ConcurrentHashMap<String, TranslationResult> translationCache = new ConcurrentHashMap<>();
 
     public SarvamAiClient(
             SarvamProperties properties,
@@ -131,44 +158,70 @@ public class SarvamAiClient {
         }
 
         try {
-            MultiValueMap<String, Object> multipartBody = new LinkedMultiValueMap<>();
-            ByteArrayResource fileResource = new ByteArrayResource(audioBytes) {
-                @Override
-                public String getFilename() {
-                    return effectiveFilename;
+            String requestedLang = (languageCode == null || languageCode.isBlank()) ? "unknown" : languageCode;
+            JsonNode response;
+            try {
+                response = callSaarasStt(audioBytes, effectiveFilename, model, requestedLang);
+            } catch (HttpStatusCodeException ex) {
+                if (ex.getStatusCode().value() == 400 && !"unknown".equalsIgnoreCase(requestedLang)) {
+                    log.warn("Saaras v4 rejected language_code='{}' (HTTP 400: {}); retrying with language_code='unknown'",
+                            requestedLang, truncate(ex.getResponseBodyAsString(), 200));
+                    response = callSaarasStt(audioBytes, effectiveFilename, model, "unknown");
+                } else {
+                    throw ex;
                 }
-            };
-            HttpHeaders partHeaders = new HttpHeaders();
-            partHeaders.setContentType(resolveAudioMediaType(effectiveFilename));
-            multipartBody.add("file", new HttpEntity<>(fileResource, partHeaders));
-            multipartBody.add("model", model);
-            multipartBody.add("mode", "codemix");
-            multipartBody.add("language_code", (languageCode == null || languageCode.isBlank()) ? "unknown" : languageCode);
-
-            JsonNode response = restClient.post()
-                    .uri(SAARAS_STT_PATH)
-                    .header("api-subscription-key", properties.apiKey())
-                    .contentType(MediaType.MULTIPART_FORM_DATA)
-                    .body(multipartBody)
-                    .retrieve()
-                    .body(JsonNode.class);
+            }
 
             long latencyMs = elapsedMs(startNanos);
-            String transcript = response != null ? response.path("transcript").asText("") : "";
+            String transcript = response != null ? response.path("transcript").asText("").trim() : "";
             String detectedLang = response != null ? response.path("language_code").asText("hi-IN") : "hi-IN";
             double probability = response != null ? response.path("language_probability").asDouble(0.95) : 0.95;
             String requestId = response != null ? response.path("request_id").asText(UUID.randomUUID().toString()) : UUID.randomUUID().toString();
 
+            if (transcript.isBlank()) {
+                throw new IllegalStateException("Saaras v4 returned empty transcript");
+            }
+
             recordTelemetry(caseId, "Saaras v4", model, SAARAS_STT_URL, latencyMs, ExecutionMode.LIVE, true,
-                    "mode=codemix, lang=" + detectedLang);
+                    "mode=codemix, lang=" + detectedLang + ", chars=" + transcript.length());
             return new SttResult(transcript, detectedLang, probability, latencyMs, ExecutionMode.LIVE, model, SAARAS_STT_URL, requestId);
         } catch (Exception ex) {
             long latencyMs = elapsedMs(startNanos);
-            log.warn("Saaras v4 live call failed ({}); using offline fallback", ex.getMessage());
+            String errDetail = ex instanceof HttpStatusCodeException httpEx
+                    ? "HTTP " + httpEx.getStatusCode().value() + ": " + httpEx.getResponseBodyAsString()
+                    : ex.getMessage();
+            log.warn("Saaras v4 live call failed ({})", truncate(errDetail, 260));
             recordTelemetry(caseId, "Saaras v4", model, SAARAS_STT_URL, latencyMs, ExecutionMode.FALLBACK, false,
-                    "Upstream fallback: " + truncate(ex.getMessage(), 180));
-            return buildFallbackStt(audioBytes, languageCode, latencyMs, model);
+                    "Live STT error: " + truncate(errDetail, 180));
+            throw new IllegalArgumentException(
+                    "Could not transcribe your voice clearly via Saaras v4 (" + truncate(errDetail, 120)
+                            + "). Please speak clearly for 2-3 seconds or type your defense."
+            );
         }
+    }
+
+    private JsonNode callSaarasStt(byte[] audioBytes, String effectiveFilename, String model, String languageCode) {
+        MultiValueMap<String, Object> multipartBody = new LinkedMultiValueMap<>();
+        ByteArrayResource fileResource = new ByteArrayResource(audioBytes) {
+            @Override
+            public String getFilename() {
+                return effectiveFilename;
+            }
+        };
+        HttpHeaders partHeaders = new HttpHeaders();
+        partHeaders.setContentType(resolveAudioMediaType(effectiveFilename));
+        multipartBody.add("file", new HttpEntity<>(fileResource, partHeaders));
+        multipartBody.add("model", model);
+        multipartBody.add("mode", "codemix");
+        multipartBody.add("language_code", languageCode);
+
+        return restClient.post()
+                .uri(SAARAS_STT_PATH)
+                .header("api-subscription-key", properties.apiKey())
+                .contentType(MediaType.MULTIPART_FORM_DATA)
+                .body(multipartBody)
+                .retrieve()
+                .body(JsonNode.class);
     }
 
     /**
@@ -270,10 +323,13 @@ public class SarvamAiClient {
             );
         } catch (Exception ex) {
             long latencyMs = elapsedMs(startNanos);
-            log.warn("Sarvam Prism live call failed ({}); using offline fallback", ex.getMessage());
+            String errDetail = ex instanceof HttpStatusCodeException httpEx
+                    ? "HTTP " + httpEx.getStatusCode().value() + ": " + httpEx.getResponseBodyAsString()
+                    : ex.getMessage();
+            log.warn("Sarvam Prism live call failed ({}); using offline fallback", truncate(errDetail, 240));
             PrismResult fallback = buildFallbackPrism(stateContext, latencyMs, model);
             recordTelemetry(caseId, "Sarvam Prism", model, PRISM_DECISIONS_URL, latencyMs, ExecutionMode.FALLBACK, false,
-                    "Upstream fallback: " + truncate(ex.getMessage(), 180));
+                    "Upstream fallback: " + truncate(errDetail, 180));
             return fallback;
         }
     }
@@ -284,6 +340,17 @@ public class SarvamAiClient {
     public ChatResult generateJudgeDialogue(
             String caseId,
             String systemPrompt,
+            String userPrompt,
+            String fallbackDialogue,
+            String clientIp
+    ) {
+        return generateJudgeDialogue(caseId, systemPrompt, List.of(), userPrompt, fallbackDialogue, clientIp);
+    }
+
+    public ChatResult generateJudgeDialogue(
+            String caseId,
+            String systemPrompt,
+            List<Map<String, String>> priorTurns,
             String userPrompt,
             String fallbackDialogue,
             String clientIp
@@ -307,22 +374,28 @@ public class SarvamAiClient {
         }
 
         try {
-            Map<String, Object> payload = new LinkedHashMap<>();
-            payload.put("model", model);
-            payload.put("temperature", 0.45);
-            payload.put("max_tokens", 220);
-            payload.put("messages", List.of(
-                    Map.of("role", "system", "content", systemPrompt),
-                    Map.of("role", "user", "content", userPrompt)
-            ));
-
-            JsonNode response = restClient.post()
-                    .uri(SARVAM_105B_CHAT_PATH)
-                    .header("Authorization", "Bearer " + properties.apiKey())
-                    .contentType(MediaType.APPLICATION_JSON)
-                    .body(payload)
-                    .retrieve()
-                    .body(JsonNode.class);
+            List<Map<String, String>> messages = normalizeChatMessages(systemPrompt, priorTurns, userPrompt);
+            JsonNode response;
+            try {
+                response = callSarvamChat(SARVAM_105B_CHAT_PATH, model, messages);
+            } catch (HttpStatusCodeException ex) {
+                int code = ex.getStatusCode().value();
+                if (code == 400 && messages.size() > 2) {
+                    log.warn("Sarvam 105B rejected multi-turn history (HTTP 400: {}); retrying compact single-turn prompt",
+                            truncate(ex.getResponseBodyAsString(), 200));
+                    List<Map<String, String>> compact = List.of(
+                            Map.of("role", "system", "content", systemPrompt),
+                            Map.of("role", "user", "content", userPrompt)
+                    );
+                    response = callSarvamChat(SARVAM_105B_CHAT_PATH, model, compact);
+                } else if (code == 404 || code == 422) {
+                    log.warn("Sarvam 105B /v2 returned HTTP {} ({}); retrying /v1/chat/completions",
+                            code, truncate(ex.getResponseBodyAsString(), 200));
+                    response = callSarvamChat("/v1/chat/completions", model, messages);
+                } else {
+                    throw ex;
+                }
+            }
 
             long latencyMs = elapsedMs(startNanos);
             String content = "";
@@ -335,13 +408,16 @@ public class SarvamAiClient {
             String requestId = response.path("id").asText(UUID.randomUUID().toString());
 
             recordTelemetry(caseId, "Sarvam 105B Conversations", model, SARVAM_105B_CHAT_URL, latencyMs,
-                    ExecutionMode.LIVE, true, "chars=" + content.length());
+                    ExecutionMode.LIVE, true, "chars=" + content.length() + ", turns=" + messages.size());
             return new ChatResult(content, latencyMs, ExecutionMode.LIVE, model, SARVAM_105B_CHAT_URL, requestId);
         } catch (Exception ex) {
             long latencyMs = elapsedMs(startNanos);
-            log.warn("Sarvam 105B Conversations live call failed ({}); using offline fallback", ex.getMessage());
+            String errDetail = ex instanceof HttpStatusCodeException httpEx
+                    ? "HTTP " + httpEx.getStatusCode().value() + ": " + httpEx.getResponseBodyAsString()
+                    : ex.getMessage();
+            log.warn("Sarvam 105B Conversations live call failed ({}); using offline fallback", truncate(errDetail, 240));
             recordTelemetry(caseId, "Sarvam 105B Conversations", model, SARVAM_105B_CHAT_URL, latencyMs,
-                    ExecutionMode.FALLBACK, false, "Upstream fallback: " + truncate(ex.getMessage(), 180));
+                    ExecutionMode.FALLBACK, false, "Upstream fallback: " + truncate(errDetail, 180));
             return new ChatResult(
                     fallbackDialogue,
                     latencyMs,
@@ -351,6 +427,70 @@ public class SarvamAiClient {
                     "fallback-" + UUID.randomUUID().toString().substring(0, 8)
             );
         }
+    }
+
+    private JsonNode callSarvamChat(String path, String model, List<Map<String, String>> messages) {
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("model", model);
+        payload.put("temperature", 0.6);
+        payload.put("max_tokens", 1024);
+        payload.put("messages", messages);
+
+        return restClient.post()
+                .uri(path)
+                .header("Authorization", "Bearer " + properties.apiKey())
+                .header("api-subscription-key", properties.apiKey())
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(payload)
+                .retrieve()
+                .body(JsonNode.class);
+    }
+
+    /**
+     * Ensures strict OpenAI / Sarvam chat message ordering: {@code system}, followed by strictly
+     * alternating {@code user -> assistant -> user ... -> user} turns (never {@code system -> assistant}).
+     */
+    static List<Map<String, String>> normalizeChatMessages(
+            String systemPrompt,
+            List<Map<String, String>> priorTurns,
+            String latestUserPrompt
+    ) {
+        List<Map<String, String>> normalized = new ArrayList<>();
+        normalized.add(Map.of("role", "system", "content", systemPrompt));
+
+        List<Map<String, String>> turns = new ArrayList<>();
+        if (priorTurns != null) {
+            for (Map<String, String> turn : priorTurns) {
+                if (turn == null) continue;
+                String role = turn.get("role");
+                String content = turn.get("content");
+                if (role == null || content == null || content.isBlank()) continue;
+                if (!"user".equals(role) && !"assistant".equals(role)) continue;
+
+                // First turn after system MUST be user
+                if (turns.isEmpty() && "assistant".equals(role)) {
+                    turns.add(Map.of("role", "user", "content", "Checkout intercepted — please open the courtroom challenge."));
+                }
+
+                if (!turns.isEmpty() && turns.get(turns.size() - 1).get("role").equals(role)) {
+                    Map<String, String> prev = turns.remove(turns.size() - 1);
+                    turns.add(Map.of("role", role, "content", prev.get("content") + "\n" + content.trim()));
+                } else {
+                    turns.add(Map.of("role", role, "content", content.trim()));
+                }
+            }
+        }
+
+        // Append latest user prompt while preserving strict alternation
+        if (!turns.isEmpty() && "user".equals(turns.get(turns.size() - 1).get("role"))) {
+            Map<String, String> prev = turns.remove(turns.size() - 1);
+            turns.add(Map.of("role", "user", "content", prev.get("content") + "\n\n" + latestUserPrompt));
+        } else {
+            turns.add(Map.of("role", "user", "content", latestUserPrompt));
+        }
+
+        normalized.addAll(turns);
+        return normalized;
     }
 
     /**
@@ -364,13 +504,29 @@ public class SarvamAiClient {
             String cacheKey,
             String clientIp
     ) {
+        return synthesizeJudgeVoice(caseId, text, languageCode, speaker, null, cacheKey, clientIp);
+    }
+
+    /**
+     * 4b. Bulbul v4 Flash — Persona-aware TTS that selects a distinct Indian voice per persona
+     * ({@code didi} = female CA Didi, {@code dadaji} = male strict Dadaji, {@code coach} = calm Walk-Out Coach)
+     * with automatic same-gender speaker fallback if Bulbul rejects a candidate ID.
+     */
+    public TtsResult synthesizeJudgeVoice(
+            String caseId,
+            String text,
+            String languageCode,
+            String explicitSpeaker,
+            String persona,
+            String cacheKey,
+            String clientIp
+    ) {
         String model = properties.models().bulbul();
         String effectiveLang = (languageCode == null || languageCode.isBlank())
                 ? properties.tts().defaultLanguageCode()
                 : languageCode;
-        String effectiveSpeaker = (speaker == null || speaker.isBlank())
-                ? properties.tts().defaultSpeaker()
-                : speaker;
+        List<String> speakerCandidates = resolveSpeakerCandidates(explicitSpeaker, persona);
+        String primarySpeaker = speakerCandidates.get(0);
 
         boolean cacheEnabled = properties.creditShield() != null && properties.creditShield().enableOpeningAudioCache();
         if (cacheEnabled && cacheKey != null && !cacheKey.isBlank()) {
@@ -389,7 +545,8 @@ public class SarvamAiClient {
                         cached.requestId()
                 );
                 recordTelemetry(caseId, "Bulbul v4 Flash", model, BULBUL_TTS_URL, 0L,
-                        ExecutionMode.CACHE, true, "Credit Shield cache hit (key=" + cacheKey + ")");
+                        ExecutionMode.CACHE, true,
+                        "Credit Shield cache hit (key=" + cacheKey + ", speaker=" + cached.speaker() + ")");
                 return cacheHit;
             }
         }
@@ -403,7 +560,7 @@ public class SarvamAiClient {
                     FALLBACK_CHIME_WAV_BASE64,
                     "audio/wav",
                     effectiveLang,
-                    effectiveSpeaker,
+                    primarySpeaker,
                     latencyMs,
                     ExecutionMode.FALLBACK,
                     model,
@@ -415,79 +572,412 @@ public class SarvamAiClient {
                 openingAudioCache.put(cacheKey, fallback);
             }
             recordTelemetry(caseId, "Bulbul v4 Flash", model, BULBUL_TTS_URL, latencyMs,
-                    ExecutionMode.FALLBACK, true, "Offline dev fallback chime WAV (speaker=" + effectiveSpeaker + ")");
+                    ExecutionMode.FALLBACK, true, "Offline dev fallback chime WAV (speaker=" + primarySpeaker + ")");
+            return fallback;
+        }
+
+        String bulbulLanguageCode = resolveBulbulLanguageCode(effectiveLang);
+        String ttsText = normalizeTextForTts(truncate(text, 2400), effectiveLang);
+        Exception lastException = null;
+
+        for (String candidateSpeaker : speakerCandidates) {
+            try {
+                Map<String, Object> payload = new LinkedHashMap<>();
+                payload.put("text", ttsText);
+                payload.put("language_code", bulbulLanguageCode);
+                payload.put("model", model);
+                payload.put("speaker", candidateSpeaker);
+                payload.put("pace", properties.tts().pace());
+                payload.put("speech_sample_rate", properties.tts().sampleRate());
+                payload.put("output_audio_codec", "wav");
+
+                JsonNode response = restClient.post()
+                        .uri(BULBUL_TTS_PATH)
+                        .header("api-subscription-key", properties.apiKey())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .body(payload)
+                        .retrieve()
+                        .body(JsonNode.class);
+
+                long latencyMs = elapsedMs(startNanos);
+                String audioBase64 = "";
+                if (response != null && response.path("audios").isArray() && !response.path("audios").isEmpty()) {
+                    audioBase64 = response.path("audios").get(0).asText("");
+                }
+                if (audioBase64.isBlank()) {
+                    throw new IllegalStateException("Empty audios[] returned by Bulbul v4 Flash");
+                }
+                String requestId = response.path("request_id").asText(UUID.randomUUID().toString());
+
+                TtsResult result = new TtsResult(
+                        audioBase64,
+                        "audio/wav",
+                        effectiveLang,
+                        candidateSpeaker,
+                        latencyMs,
+                        ExecutionMode.LIVE,
+                        model,
+                        BULBUL_TTS_URL,
+                        cacheKey,
+                        requestId
+                );
+                if (cacheEnabled && cacheKey != null && !cacheKey.isBlank()) {
+                    openingAudioCache.put(cacheKey, result);
+                }
+
+                String langNote = effectiveLang.equals(bulbulLanguageCode)
+                        ? "lang=" + effectiveLang
+                        : "requested=" + effectiveLang + ", ttsLang=" + bulbulLanguageCode;
+                recordTelemetry(caseId, "Bulbul v4 Flash", model, BULBUL_TTS_URL, latencyMs,
+                        ExecutionMode.LIVE, true,
+                        "persona=" + (persona == null ? "default" : persona) + ", speaker=" + candidateSpeaker + ", " + langNote);
+                return result;
+            } catch (HttpStatusCodeException ex) {
+                lastException = ex;
+                int statusCode = ex.getStatusCode().value();
+                if (statusCode == 400 || statusCode == 422) {
+                    log.warn("Bulbul v4 Flash rejected speaker '{}' (HTTP {}: {}); trying next persona speaker candidate",
+                            candidateSpeaker, statusCode, truncate(ex.getResponseBodyAsString(), 220));
+                    continue;
+                }
+                break;
+            } catch (Exception ex) {
+                lastException = ex;
+                break;
+            }
+        }
+
+        long latencyMs = elapsedMs(startNanos);
+        String errMsg = lastException != null ? lastException.getMessage() : "unknown error";
+        log.warn("Bulbul v4 Flash live call failed ({}); using offline fallback audio", errMsg);
+        recordTelemetry(caseId, "Bulbul v4 Flash", model, BULBUL_TTS_URL, latencyMs,
+                ExecutionMode.FALLBACK, false, "Upstream fallback: " + truncate(errMsg, 180));
+        return new TtsResult(
+                FALLBACK_CHIME_WAV_BASE64,
+                "audio/wav",
+                effectiveLang,
+                primarySpeaker,
+                latencyMs,
+                ExecutionMode.FALLBACK,
+                model,
+                BULBUL_TTS_URL,
+                cacheKey,
+                "fallback-tts-" + UUID.randomUUID().toString().substring(0, 8)
+        );
+    }
+
+    public String resolvePrimarySpeakerForPersona(String explicitSpeaker, String persona) {
+        return resolveSpeakerCandidates(explicitSpeaker, persona).get(0);
+    }
+
+    public List<String> resolveSpeakerCandidates(String explicitSpeaker, String persona) {
+        List<String> candidates = new ArrayList<>();
+        if (explicitSpeaker != null && !explicitSpeaker.isBlank()) {
+            candidates.add(explicitSpeaker.trim());
+        }
+        String normalizedPersona = persona == null ? "didi" : persona.trim().toLowerCase(Locale.ROOT);
+        SarvamProperties.Tts tts = properties.tts();
+
+        if (normalizedPersona.contains("dadaji") || normalizedPersona.contains("strict")) {
+            addUnique(candidates, tts != null ? tts.effectiveDadajiSpeaker() : "shubh_enhi_ads");
+            addUnique(candidates, "shubh_enhi_ads");
+            addUnique(candidates, "rohan_en_recovery");
+            addUnique(candidates, "shubh_hi_ecomm");
+            addUnique(candidates, "sunny_en_social");
+        } else if (normalizedPersona.contains("coach") || normalizedPersona.contains("walk")) {
+            addUnique(candidates, tts != null ? tts.effectiveCoachSpeaker() : "roopa_hi_companion");
+            addUnique(candidates, "roopa_hi_companion");
+            addUnique(candidates, "simran_en_customer");
+            addUnique(candidates, "shalini_enhi_companion");
+            addUnique(candidates, "sunny_en_social");
+            addUnique(candidates, "shubh_enhi_ads");
+        } else {
+            // Default / CA Didi: Female voice candidates first
+            addUnique(candidates, tts != null ? tts.effectiveDidiSpeaker() : "aparna_hi_customer");
+            addUnique(candidates, "aparna_hi_customer");
+            addUnique(candidates, "shalini_enhi_companion");
+            addUnique(candidates, "simran_en_customer");
+            addUnique(candidates, "roopa_hi_companion");
+            addUnique(candidates, "ishita_hi_devotional");
+            addUnique(candidates, "sanchita_en_recovery");
+            addUnique(candidates, tts != null && tts.defaultSpeaker() != null && !tts.defaultSpeaker().isBlank()
+                    ? tts.defaultSpeaker().trim()
+                    : "shubh_enhi_ads");
+        }
+        return List.copyOf(candidates);
+    }
+
+    private static void addUnique(List<String> list, String value) {
+        if (value != null && !value.isBlank() && !list.contains(value)) {
+            list.add(value);
+        }
+    }
+
+    /**
+     * 5. Sarvam Vision (Document AI) — Asynchronous cart screenshot OCR pipeline:
+     * {@code POST /doc-ai/v1/job/parse} -> poll {@code GET /doc-ai/v1/job/{job_id}/status}
+     * -> fetch {@code GET /doc-ai/v1/job/{job_id}/results}.
+     */
+    public VisionParseResult parseDocumentWithVision(
+            String caseId,
+            byte[] fileBytes,
+            String filename,
+            String languageCode,
+            String hintText,
+            String clientIp
+    ) {
+        rateLimiter.checkAndConsume(clientIp);
+        String model = properties.effectiveVisionModel();
+        SarvamProperties.Vision visionCfg = properties.effectiveVision();
+        String effectiveFilename = (filename == null || filename.isBlank()) ? "cart-screenshot.png" : filename;
+        String effectiveLanguage = (languageCode == null || languageCode.isBlank())
+                ? visionCfg.defaultLanguage()
+                : languageCode.trim();
+        String outputFormat = (visionCfg.outputFormat() == null || visionCfg.outputFormat().isBlank())
+                ? "json"
+                : visionCfg.outputFormat().trim();
+        long startNanos = System.nanoTime();
+
+        if (!properties.isLiveEnabled()) {
+            long latencyMs = elapsedMs(startNanos);
+            VisionParseResult fallback = buildFallbackVision(effectiveFilename, hintText, latencyMs, model);
+            recordTelemetry(caseId, "Sarvam Vision", model, SARVAM_VISION_PARSE_URL, latencyMs,
+                    ExecutionMode.FALLBACK, true, "Offline dev fallback OCR (file=" + effectiveFilename + ")");
             return fallback;
         }
 
         try {
-            String bulbulLanguageCode = resolveBulbulLanguageCode(effectiveLang);
-            String ttsText = normalizeTextForTts(truncate(text, 2400), effectiveLang);
+            MultiValueMap<String, Object> multipartBody = new LinkedMultiValueMap<>();
+            ByteArrayResource fileResource = new ByteArrayResource(fileBytes) {
+                @Override
+                public String getFilename() {
+                    return effectiveFilename;
+                }
+            };
+            HttpHeaders partHeaders = new HttpHeaders();
+            partHeaders.setContentType(resolveDocumentMediaType(effectiveFilename));
+            multipartBody.add("file", new HttpEntity<>(fileResource, partHeaders));
+            multipartBody.add("language", effectiveLanguage);
+            multipartBody.add("output_format", outputFormat);
 
-            Map<String, Object> payload = new LinkedHashMap<>();
-            payload.put("text", ttsText);
-            payload.put("language_code", bulbulLanguageCode);
-            payload.put("model", model);
-            payload.put("speaker", effectiveSpeaker);
-            payload.put("pace", properties.tts().pace());
-            payload.put("speech_sample_rate", properties.tts().sampleRate());
-            payload.put("output_audio_codec", "wav");
-
-            JsonNode response = restClient.post()
-                    .uri(BULBUL_TTS_PATH)
+            JsonNode submitResponse = restClient.post()
+                    .uri(SARVAM_VISION_PARSE_PATH)
                     .header("api-subscription-key", properties.apiKey())
-                    .contentType(MediaType.APPLICATION_JSON)
-                    .body(payload)
+                    .contentType(MediaType.MULTIPART_FORM_DATA)
+                    .body(multipartBody)
                     .retrieve()
                     .body(JsonNode.class);
 
-            long latencyMs = elapsedMs(startNanos);
-            String audioBase64 = "";
-            if (response != null && response.path("audios").isArray() && !response.path("audios").isEmpty()) {
-                audioBase64 = response.path("audios").get(0).asText("");
+            String jobId = submitResponse != null ? submitResponse.path("job_id").asText("") : "";
+            if (jobId.isBlank()) {
+                throw new IllegalStateException("Missing job_id in Sarvam Vision parse response");
             }
-            if (audioBase64.isBlank()) {
-                throw new IllegalStateException("Empty audios[] returned by Bulbul v4 Flash");
-            }
-            String requestId = response.path("request_id").asText(UUID.randomUUID().toString());
 
-            TtsResult result = new TtsResult(
-                    audioBase64,
-                    "audio/wav",
-                    effectiveLang,
-                    effectiveSpeaker,
+            int maxAttempts = Math.max(1, visionCfg.maxPollAttempts());
+            long pollIntervalMs = Math.max(100, visionCfg.pollIntervalMs());
+            String jobStatus = submitResponse.path("status").asText("pending").toLowerCase(Locale.ROOT);
+            int pagesProcessed = 1;
+            int pollAttempts = 0;
+
+            while (pollAttempts < maxAttempts
+                    && !"completed".equals(jobStatus)
+                    && !"partially_completed".equals(jobStatus)) {
+                pollAttempts++;
+                if (pollAttempts > 1) {
+                    Thread.sleep(pollIntervalMs);
+                }
+                JsonNode statusResponse = restClient.get()
+                        .uri(SARVAM_VISION_STATUS_PATH, jobId)
+                        .header("api-subscription-key", properties.apiKey())
+                        .retrieve()
+                        .body(JsonNode.class);
+
+                if (statusResponse != null) {
+                    String nextStatus = statusResponse.path("status").asText("");
+                    if (nextStatus.isBlank()) {
+                        nextStatus = statusResponse.path("job_state").asText("running");
+                    }
+                    jobStatus = nextStatus.toLowerCase(Locale.ROOT);
+                    pagesProcessed = Math.max(1, statusResponse.path("usage").path("pages_processed").asInt(1));
+
+                    if ("failed".equals(jobStatus) || "rejected".equals(jobStatus)) {
+                        String errMsg = statusResponse.path("error_message").asText("Document AI job " + jobStatus);
+                        throw new IllegalStateException("Sarvam Vision job " + jobId + " failed: " + errMsg);
+                    }
+                }
+            }
+
+            if (!"completed".equals(jobStatus) && !"partially_completed".equals(jobStatus)) {
+                throw new IllegalStateException("Sarvam Vision job " + jobId + " timed out in state: " + jobStatus);
+            }
+
+            JsonNode resultsResponse = restClient.get()
+                    .uri(SARVAM_VISION_RESULTS_PATH, jobId)
+                    .header("api-subscription-key", properties.apiKey())
+                    .retrieve()
+                    .body(JsonNode.class);
+
+            String extractedText = extractVisionTextFromResults(resultsResponse);
+            if (extractedText.isBlank()) {
+                throw new IllegalStateException("Sarvam Vision returned empty parsed text for job " + jobId);
+            }
+
+            long latencyMs = elapsedMs(startNanos);
+            recordTelemetry(caseId, "Sarvam Vision", model, SARVAM_VISION_PARSE_URL, latencyMs,
+                    ExecutionMode.LIVE, true,
+                    "jobId=" + jobId + ", status=" + jobStatus + ", polls=" + pollAttempts + ", pages=" + pagesProcessed);
+
+            return new VisionParseResult(
+                    jobId,
+                    jobStatus,
+                    extractedText,
+                    pagesProcessed,
+                    pollAttempts,
                     latencyMs,
                     ExecutionMode.LIVE,
                     model,
-                    BULBUL_TTS_URL,
-                    cacheKey,
-                    requestId
+                    SARVAM_VISION_PARSE_URL
             );
-            if (cacheEnabled && cacheKey != null && !cacheKey.isBlank()) {
-                openingAudioCache.put(cacheKey, result);
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            long latencyMs = elapsedMs(startNanos);
+            log.warn("Sarvam Vision polling interrupted; using offline fallback");
+            recordTelemetry(caseId, "Sarvam Vision", model, SARVAM_VISION_PARSE_URL, latencyMs,
+                    ExecutionMode.FALLBACK, false, "Polling interrupted");
+            return buildFallbackVision(effectiveFilename, hintText, latencyMs, model);
+        } catch (Exception ex) {
+            long latencyMs = elapsedMs(startNanos);
+            log.warn("Sarvam Vision live call failed ({}); using offline fallback", ex.getMessage());
+            recordTelemetry(caseId, "Sarvam Vision", model, SARVAM_VISION_PARSE_URL, latencyMs,
+                    ExecutionMode.FALLBACK, false, "Upstream fallback: " + truncate(ex.getMessage(), 180));
+            return buildFallbackVision(effectiveFilename, hintText, latencyMs, model);
+        }
+    }
+
+    /**
+     * 6. Mayura v1 — Vernacular text localization ({@code POST /translate}) across Indian languages
+     * with a {@link ConcurrentHashMap} translation cache Credit Shield and safe 1,000-char chunking.
+     */
+    public TranslationResult translateWithMayura(
+            String caseId,
+            String inputText,
+            String sourceLanguageCode,
+            String targetLanguageCode,
+            String mode,
+            String speakerGender,
+            String clientIp
+    ) {
+        if (inputText == null || inputText.isBlank()) {
+            throw new IllegalArgumentException("inputText must not be blank");
+        }
+        String model = properties.effectiveMayuraModel();
+        String trimmedInput = inputText.trim();
+        String effectiveSource = normalizeMayuraSourceLanguage(sourceLanguageCode);
+        String effectiveTarget = normalizeMayuraTargetLanguage(targetLanguageCode);
+        String effectiveMode = normalizeMayuraMode(mode, properties.effectiveTranslation().defaultMode());
+        String cacheKey = "mayura:" + effectiveSource + "->" + effectiveTarget + ":" + effectiveMode + ":" + trimmedInput.hashCode() + ":" + trimmedInput.length();
+
+        boolean cacheEnabled = properties.effectiveTranslation().enableTranslationCache();
+        if (cacheEnabled) {
+            TranslationResult cached = translationCache.get(cacheKey);
+            if (cached != null && trimmedInput.equals(cached.sourceText())) {
+                TranslationResult cacheHit = new TranslationResult(
+                        cached.sourceText(),
+                        cached.translatedText(),
+                        cached.sourceLanguageCode(),
+                        cached.targetLanguageCode(),
+                        cached.mode(),
+                        0L,
+                        ExecutionMode.CACHE,
+                        cached.model(),
+                        cached.endpoint(),
+                        cacheKey
+                );
+                recordTelemetry(caseId, "Mayura v1", model, MAYURA_TRANSLATE_URL, 0L,
+                        ExecutionMode.CACHE, true, "Credit Shield cache hit (" + effectiveSource + "->" + effectiveTarget + ")");
+                return cacheHit;
+            }
+        }
+
+        rateLimiter.checkAndConsume(clientIp);
+        long startNanos = System.nanoTime();
+
+        if (!properties.isLiveEnabled()) {
+            long latencyMs = elapsedMs(startNanos);
+            TranslationResult fallback = buildFallbackTranslation(
+                    trimmedInput, effectiveSource, effectiveTarget, effectiveMode, cacheKey, latencyMs, model
+            );
+            if (cacheEnabled) {
+                translationCache.put(cacheKey, fallback);
+            }
+            recordTelemetry(caseId, "Mayura v1", model, MAYURA_TRANSLATE_URL, latencyMs,
+                    ExecutionMode.FALLBACK, true, "Offline dev fallback (" + effectiveSource + "->" + effectiveTarget + ")");
+            return fallback;
+        }
+
+        try {
+            List<String> chunks = splitForMayuraLimit(trimmedInput, MAYURA_MAX_CHUNK_CHARS);
+            List<String> translatedChunks = new ArrayList<>(chunks.size());
+            String detectedSource = effectiveSource;
+
+            for (String chunk : chunks) {
+                Map<String, Object> payload = new LinkedHashMap<>();
+                payload.put("input", chunk);
+                payload.put("source_language_code", effectiveSource);
+                payload.put("target_language_code", effectiveTarget);
+                payload.put("model", model);
+                payload.put("mode", effectiveMode);
+                if (speakerGender != null && ("Male".equalsIgnoreCase(speakerGender.trim()) || "Female".equalsIgnoreCase(speakerGender.trim()))) {
+                    payload.put("speaker_gender",
+                            "Male".equalsIgnoreCase(speakerGender.trim()) ? "Male" : "Female");
+                }
+
+                JsonNode response = restClient.post()
+                        .uri(MAYURA_TRANSLATE_PATH)
+                        .header("api-subscription-key", properties.apiKey())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .body(payload)
+                        .retrieve()
+                        .body(JsonNode.class);
+
+                String translatedChunk = response != null ? response.path("translated_text").asText("").trim() : "";
+                if (translatedChunk.isBlank()) {
+                    throw new IllegalStateException("Empty translated_text returned by Mayura v1");
+                }
+                if (response.hasNonNull("source_language_code") && !response.path("source_language_code").asText("").isBlank()) {
+                    detectedSource = response.path("source_language_code").asText(detectedSource);
+                }
+                translatedChunks.add(translatedChunk);
             }
 
-            String langNote = effectiveLang.equals(bulbulLanguageCode)
-                    ? "lang=" + effectiveLang
-                    : "requested=" + effectiveLang + ", ttsLang=" + bulbulLanguageCode;
-            recordTelemetry(caseId, "Bulbul v4 Flash", model, BULBUL_TTS_URL, latencyMs,
-                    ExecutionMode.LIVE, true, "speaker=" + effectiveSpeaker + ", " + langNote);
+            String fullTranslation = String.join(" ", translatedChunks).trim();
+            long latencyMs = elapsedMs(startNanos);
+            TranslationResult result = new TranslationResult(
+                    trimmedInput,
+                    fullTranslation,
+                    detectedSource,
+                    effectiveTarget,
+                    effectiveMode,
+                    latencyMs,
+                    ExecutionMode.LIVE,
+                    model,
+                    MAYURA_TRANSLATE_URL,
+                    cacheKey
+            );
+            if (cacheEnabled) {
+                translationCache.put(cacheKey, result);
+            }
+            recordTelemetry(caseId, "Mayura v1", model, MAYURA_TRANSLATE_URL, latencyMs,
+                    ExecutionMode.LIVE, true,
+                    detectedSource + "->" + effectiveTarget + ", mode=" + effectiveMode + ", chunks=" + chunks.size());
             return result;
         } catch (Exception ex) {
             long latencyMs = elapsedMs(startNanos);
-            log.warn("Bulbul v4 Flash live call failed ({}); using offline fallback audio", ex.getMessage());
-            recordTelemetry(caseId, "Bulbul v4 Flash", model, BULBUL_TTS_URL, latencyMs,
+            log.warn("Mayura v1 live call failed ({}); using offline fallback translation", ex.getMessage());
+            recordTelemetry(caseId, "Mayura v1", model, MAYURA_TRANSLATE_URL, latencyMs,
                     ExecutionMode.FALLBACK, false, "Upstream fallback: " + truncate(ex.getMessage(), 180));
-            return new TtsResult(
-                    FALLBACK_CHIME_WAV_BASE64,
-                    "audio/wav",
-                    effectiveLang,
-                    effectiveSpeaker,
-                    latencyMs,
-                    ExecutionMode.FALLBACK,
-                    model,
-                    BULBUL_TTS_URL,
-                    cacheKey,
-                    "fallback-tts-" + UUID.randomUUID().toString().substring(0, 8)
+            return buildFallbackTranslation(
+                    trimmedInput, effectiveSource, effectiveTarget, effectiveMode, cacheKey, latencyMs, model
             );
         }
     }
@@ -525,6 +1015,22 @@ public class SarvamAiClient {
                         BULBUL_TTS_URL,
                         "api-subscription-key",
                         "Synthesizes low-latency courtroom voice playback with preset audio caching"
+                ),
+                new ProductSpec(
+                        "Sarvam Vision",
+                        "Document AI / Cart OCR",
+                        properties.effectiveVisionModel(),
+                        SARVAM_VISION_PARSE_URL,
+                        "api-subscription-key",
+                        "Parses real Swiggy, Zomato, Zepto, and Amazon cart screenshots into structured items and fees"
+                ),
+                new ProductSpec(
+                        "Mayura v1",
+                        "Vernacular Translation",
+                        properties.effectiveMayuraModel(),
+                        MAYURA_TRANSLATE_URL,
+                        "api-subscription-key",
+                        "Localizes verdicts and savings summaries across Hinglish, Hindi, Tamil, Marathi, Kannada, and Bengali"
                 )
         );
     }
@@ -535,12 +1041,22 @@ public class SarvamAiClient {
                 cacheEnabled,
                 openingAudioCache.size(),
                 List.copyOf(openingAudioCache.keySet()),
-                rateLimiter.getMaxRequestsPerMinute()
+                rateLimiter.getMaxRequestsPerMinute(),
+                translationCache.size()
         );
     }
 
     public void clearOpeningAudioCache() {
         openingAudioCache.clear();
+    }
+
+    public void clearTranslationCache() {
+        translationCache.clear();
+    }
+
+    public void clearAllCaches() {
+        openingAudioCache.clear();
+        translationCache.clear();
     }
 
     public boolean isLiveEnabled() {
@@ -611,6 +1127,282 @@ public class SarvamAiClient {
         return MediaType.parseMediaType("audio/webm");
     }
 
+    private static MediaType resolveDocumentMediaType(String filename) {
+        String lower = filename == null ? "" : filename.toLowerCase(Locale.ROOT);
+        if (lower.endsWith(".pdf")) {
+            return MediaType.APPLICATION_PDF;
+        }
+        if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) {
+            return MediaType.IMAGE_JPEG;
+        }
+        if (lower.endsWith(".webp")) {
+            return MediaType.parseMediaType("image/webp");
+        }
+        return MediaType.IMAGE_PNG;
+    }
+
+    static String extractVisionTextFromResults(JsonNode resultsResponse) {
+        if (resultsResponse == null || resultsResponse.isNull() || resultsResponse.isMissingNode()) {
+            return "";
+        }
+        List<String> collected = new ArrayList<>();
+        collectVisionTextLines(resultsResponse, collected);
+        return String.join("\n", collected).trim();
+    }
+
+    private static void collectVisionTextLines(JsonNode node, List<String> out) {
+        if (node == null || node.isNull() || node.isMissingNode()) {
+            return;
+        }
+        if (node.isArray()) {
+            for (JsonNode item : node) {
+                collectVisionTextLines(item, out);
+            }
+            return;
+        }
+        if (!node.isObject()) {
+            return;
+        }
+        // Prefer direct markdown / text / content leaf fields if present on a block or page
+        boolean matchedDirectLeaf = false;
+        for (String key : List.of("markdown", "text", "content", "extracted_text")) {
+            JsonNode field = node.get(key);
+            if (field != null && field.isTextual()) {
+                String value = field.asText("").trim();
+                if (!value.isEmpty()) {
+                    out.add(value);
+                    matchedDirectLeaf = true;
+                }
+            }
+        }
+        // Recurse into structured containers (documents -> pages -> blocks / lines / elements)
+        for (String containerKey : List.of("documents", "pages", "blocks", "lines", "elements", "items", "result", "data")) {
+            JsonNode child = node.get(containerKey);
+            if (child != null && (child.isArray() || child.isObject())) {
+                if (matchedDirectLeaf && ("blocks".equals(containerKey) || "lines".equals(containerKey))) {
+                    continue;
+                }
+                collectVisionTextLines(child, out);
+            }
+        }
+    }
+
+    private VisionParseResult buildFallbackVision(String filename, String hintText, long latencyMs, String model) {
+        String lower = filename == null ? "" : filename.toLowerCase(Locale.ROOT);
+        String ocrText;
+        if (hintText != null && !hintText.isBlank()) {
+            ocrText = hintText.trim();
+        } else if (lower.contains("zepto") || lower.contains("blinkit") || lower.contains("instamart")) {
+            ocrText = """
+                    Zepto Superstore - 9 Mins Delivery
+                    Checkout Time: 11:48 PM
+                    Amul Taaza Milk 500ml x1 ₹35
+                    Farm Fresh Eggs (6 pcs) x1 ₹55
+                    Belgian Dark Chocolate Ice Cream Tub x1 ₹210
+                    Lay's Magic Masala Party Pack x1 ₹55
+                    Item Total ₹355
+                    Handling Charge ₹15
+                    Delivery Fee ₹25
+                    To Pay ₹395
+                    """.trim();
+        } else if (lower.contains("zomato")) {
+            ocrText = """
+                    Zomato
+                    La Pino'z Pizza - Indiranagar
+                    Checkout Time: 4:40 PM
+                    Cheesy 7 Medium Pizza x1 ₹495
+                    Hazelnut Cold Coffee x1 ₹185
+                    Item Total ₹680
+                    Delivery Partner Fee ₹42
+                    Platform Fee ₹10
+                    GST & Restaurant Charges ₹38
+                    Grand Total ₹770
+                    """.trim();
+        } else if (lower.contains("amazon")) {
+            ocrText = """
+                    Amazon Fresh Cart
+                    Checkout Time: 10:25 PM
+                    Pringles Sour Cream & Onion x2 ₹240
+                    Ferrero Rocher Chocolates (16 pcs) x1 ₹549
+                    Coca-Cola Zero Sugar (6 Pack) x1 ₹240
+                    Subtotal ₹1029
+                    Delivery Fee ₹49
+                    Order Total ₹1078
+                    """.trim();
+        } else {
+            ocrText = """
+                    Swiggy
+                    Behrouz Biryani & Oven Story
+                    Checkout Time: 12:38 AM
+                    Royal Dum Chicken Biryani x1 ₹465
+                    Molten Choco Lava Cake x1 ₹89
+                    Item Total ₹554
+                    Delivery Fee ₹39
+                    Platform Fee ₹10
+                    Late Night Surge & GST ₹28
+                    To Pay ₹631
+                    """.trim();
+        }
+        return new VisionParseResult(
+                "fallback-vision-" + UUID.randomUUID().toString().substring(0, 8),
+                "completed",
+                ocrText,
+                1,
+                1,
+                latencyMs,
+                ExecutionMode.FALLBACK,
+                model,
+                SARVAM_VISION_PARSE_URL
+        );
+    }
+
+    public static String normalizeMayuraSourceLanguage(String rawCode) {
+        if (rawCode == null || rawCode.isBlank()) {
+            return "auto";
+        }
+        String trimmed = rawCode.trim();
+        if ("auto".equalsIgnoreCase(trimmed) || "unknown".equalsIgnoreCase(trimmed)) {
+            return "auto";
+        }
+        return normalizeMayuraTargetLanguage(trimmed);
+    }
+
+    public static String normalizeMayuraTargetLanguage(String rawCode) {
+        if (rawCode == null || rawCode.isBlank()) {
+            return "hi-IN";
+        }
+        String lower = rawCode.trim().toLowerCase(Locale.ROOT);
+        return switch (lower) {
+            case "hi-in", "hi", "hindi", "hinglish" -> "hi-IN";
+            case "ta-in", "ta", "tamil" -> "ta-IN";
+            case "mr-in", "mr", "marathi" -> "mr-IN";
+            case "kn-in", "kn", "kannada" -> "kn-IN";
+            case "bn-in", "bn", "bengali" -> "bn-IN";
+            case "te-in", "te", "telugu" -> "te-IN";
+            case "gu-in", "gu", "gujarati" -> "gu-IN";
+            case "ml-in", "ml", "malayalam" -> "ml-IN";
+            case "pa-in", "pa", "punjabi" -> "pa-IN";
+            case "od-in", "od", "or", "odia", "oriya" -> "od-IN";
+            case "en-in", "en", "english" -> "en-IN";
+            default -> MAYURA_SUPPORTED_LANGUAGES.contains(rawCode.trim()) ? rawCode.trim() : "hi-IN";
+        };
+    }
+
+    private static String normalizeMayuraMode(String requestedMode, String defaultMode) {
+        String candidate = (requestedMode == null || requestedMode.isBlank()) ? defaultMode : requestedMode.trim().toLowerCase(Locale.ROOT);
+        if (candidate != null && MAYURA_VALID_MODES.contains(candidate)) {
+            return candidate;
+        }
+        return "modern-colloquial";
+    }
+
+    static List<String> splitForMayuraLimit(String text, int maxLen) {
+        if (text.length() <= maxLen) {
+            return List.of(text);
+        }
+        List<String> chunks = new ArrayList<>();
+        int start = 0;
+        while (start < text.length()) {
+            int end = Math.min(text.length(), start + maxLen);
+            if (end < text.length()) {
+                int splitAt = Math.max(text.lastIndexOf(". ", end), text.lastIndexOf('\n', end));
+                if (splitAt <= start) {
+                    splitAt = text.lastIndexOf(' ', end);
+                }
+                if (splitAt > start) {
+                    end = splitAt + 1;
+                }
+            }
+            String piece = text.substring(start, end).trim();
+            if (!piece.isEmpty()) {
+                chunks.add(piece);
+            }
+            start = end;
+        }
+        return chunks;
+    }
+
+    private TranslationResult buildFallbackTranslation(
+            String inputText,
+            String sourceLang,
+            String targetLang,
+            String mode,
+            String cacheKey,
+            long latencyMs,
+            String model
+    ) {
+        String translated;
+        if ("en-IN".equals(targetLang)) {
+            translated = inputText;
+        } else {
+            String prefix = switch (targetLang) {
+                case "hi-IN" -> "[हिन्दी / Hinglish] ";
+                case "ta-IN" -> "[தமிழ்] ";
+                case "mr-IN" -> "[मराठी] ";
+                case "kn-IN" -> "[ಕನ್ನಡ] ";
+                case "bn-IN" -> "[বাংলা] ";
+                case "te-IN" -> "[తెలుగు] ";
+                case "gu-IN" -> "[ગુજરાતી] ";
+                case "ml-IN" -> "[മലയാളം] ";
+                case "pa-IN" -> "[ਪੰਜਾਬੀ] ";
+                case "od-IN" -> "[ଓଡ଼ିଆ] ";
+                default -> "[" + targetLang + "] ";
+            };
+            String localizedCore = localizeCommonCourtroomPhrases(inputText, targetLang);
+            translated = prefix + localizedCore;
+        }
+
+        return new TranslationResult(
+                inputText,
+                translated,
+                "auto".equals(sourceLang) ? "en-IN" : sourceLang,
+                targetLang,
+                mode,
+                latencyMs,
+                ExecutionMode.FALLBACK,
+                model,
+                MAYURA_TRANSLATE_URL,
+                cacheKey
+        );
+    }
+
+    private static String localizeCommonCourtroomPhrases(String text, String targetLang) {
+        return switch (targetLang) {
+            case "hi-IN" -> text
+                    .replace("PERJURY CAUGHT", "झूठ पकड़ा गया")
+                    .replace("45-Minute Craving Lock", "45 मिनट का क्रेविंग लॉक")
+                    .replace("Checkout Unlocked", "चेकआउट अनलॉक")
+                    .replace("Plea Deal Accepted", "प्ली डील मंजूर")
+                    .replace("Total Saved Jar", "कुल बचत")
+                    .replace("Weekly Cheat Passes remaining", "साप्ताहिक चीट पास शेष");
+            case "ta-IN" -> text
+                    .replace("PERJURY CAUGHT", "பொய் பிடிபட்டது")
+                    .replace("45-Minute Craving Lock", "45 நிமிட ஆசை பூட்டு")
+                    .replace("Checkout Unlocked", "செக்அவுட் திறக்கப்பட்டது")
+                    .replace("Plea Deal Accepted", "சமரசம் ஏற்கப்பட்டது")
+                    .replace("Total Saved Jar", "மொத்த சேமிப்பு")
+                    .replace("Weekly Cheat Passes remaining", "வாராந்திர சீட் பாஸ் மீதம்");
+            case "mr-IN" -> text
+                    .replace("PERJURY CAUGHT", "खोटं पकडलं गेलं")
+                    .replace("45-Minute Craving Lock", "45 मिनिटांचा क्रेविंग लॉक")
+                    .replace("Checkout Unlocked", "चेकआउट अनलॉक")
+                    .replace("Plea Deal Accepted", "प्ली डील मंजूर")
+                    .replace("Total Saved Jar", "एकूण बचत")
+                    .replace("Weekly Cheat Passes remaining", "साप्ताहिक चीट पास शिल्लक");
+            case "kn-IN" -> text
+                    .replace("PERJURY CAUGHT", "ಸುಳ್ಳು ಪತ್ತೆಯಾಗಿದೆ")
+                    .replace("45-Minute Craving Lock", "45 ನಿಮಿಷಗಳ ಲಾಕ್")
+                    .replace("Checkout Unlocked", "ಚೆಕ್‌ಔಟ್ ಅನ್‌ಲಾಕ್")
+                    .replace("Total Saved Jar", "ಒಟ್ಟು ಉಳಿತಾಯ");
+            case "bn-IN" -> text
+                    .replace("PERJURY CAUGHT", "মিথ্যা ধরা পড়েছে")
+                    .replace("45-Minute Craving Lock", "৪৫ মিনিটের লক")
+                    .replace("Checkout Unlocked", "চেকআউট আনলক")
+                    .replace("Total Saved Jar", "মোট সঞ্চয়");
+            default -> text;
+        };
+    }
+
     private PrismResult buildFallbackPrism(String stateContext, long latencyMs, String model) {
         String normalized = stateContext == null ? "" : stateContext.toLowerCase(Locale.ROOT);
         boolean isPerjury = normalized.contains("verdict_hint=perjury") || normalized.contains("perjury_detected=true");
@@ -619,6 +1411,7 @@ public class SarvamAiClient {
         boolean isTrimPlea = normalized.contains("verdict_hint=trim_plea");
         boolean isWalkout = normalized.contains("verdict_hint=walkout");
         boolean isGenuine = normalized.contains("verdict_hint=genuine_clean")
+                || normalized.contains("healthy_order=true")
                 || normalized.contains("zomato-genuine-thali")
                 || normalized.contains("homestyle thali")
                 || isCustomCleanLowCravingContext(normalized);

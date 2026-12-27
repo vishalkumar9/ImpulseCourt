@@ -38,14 +38,14 @@ import java.util.stream.Collectors;
 public class CourtService {
 
     public static final String DEFAULT_USER_ID = "demo-user";
-    public static final int DEFENSE_WINDOW_SECONDS = 22;
+    public static final int DEFENSE_WINDOW_SECONDS = 100;
 
     private static final String PROSECUTOR_SYSTEM_PROMPT = """
             You are Judge Impulse, a sharp, witty, empathetic Indian courtroom prosecutor inside ImpulseCourt.
             Your job is to intercept an impulse food or quick-commerce checkout BEFORE payment.
-            Respond in punchy Hinglish (natural Indian English + Hindi words in Roman script), maximum 2 short sentences (under 48 words).
-            Cite at least two concrete facts from the cart total/items, Fitbit stress/sleep, or cross-app Zepto/Zomato evidence,
-            and challenge the user to defend this order in 22 seconds. Never preach; be crisp and dramatic like an Indian courtroom.
+            Respond in punchy, natural conversational language matching the target language, maximum 2 short sentences (under 48 words).
+            STRICT FACTUAL GROUNDING: ONLY cite the exact app name, cart items, rupee amounts, Fitbit sleep/stress/steps, and Cross-App Receipts explicitly given in the prompt. NEVER invent or assume any receipt, restaurant, price, or app that is not explicitly listed.
+            Challenge the user to defend this order in 100 seconds. Never preach; be crisp and human.
             """;
 
     private final PresetCatalog presetCatalog;
@@ -83,6 +83,7 @@ public class CourtService {
             Double sleepHours,
             Integer hrvStressScore,
             Integer stepsToday,
+            Integer dailyStepGoal,
             List<CartItem> customItems,
             List<CrossAppEvidence> customEvidence,
             String languageCode,
@@ -99,12 +100,31 @@ public class CourtService {
                 Integer hrvStressScore,
                 Integer stepsToday,
                 List<CartItem> customItems,
+                List<CrossAppEvidence> customEvidence,
                 String languageCode,
                 String speaker,
                 String persona
         ) {
             this(presetId, appName, merchantName, checkoutTimeLabel, cartTotalInr, sleepHours,
-                    hrvStressScore, stepsToday, customItems, null, languageCode, speaker, persona);
+                    hrvStressScore, stepsToday, null, customItems, customEvidence, languageCode, speaker, persona);
+        }
+
+        public InterceptRequest(
+                String presetId,
+                String appName,
+                String merchantName,
+                String checkoutTimeLabel,
+                Integer cartTotalInr,
+                Double sleepHours,
+                Integer hrvStressScore,
+                Integer stepsToday,
+                List<CartItem> customItems,
+                String languageCode,
+                String speaker,
+                String persona
+        ) {
+            this(presetId, appName, merchantName, checkoutTimeLabel, cartTotalInr, sleepHours,
+                    hrvStressScore, stepsToday, null, customItems, null, languageCode, speaker, persona);
         }
     }
 
@@ -188,10 +208,14 @@ public class CourtService {
                 ? effectiveRequest.cartTotalInr()
                 : preset.totalInr();
 
+        int effectiveDailyStepGoal = (effectiveRequest.dailyStepGoal() != null && effectiveRequest.dailyStepGoal() > 0)
+                ? effectiveRequest.dailyStepGoal()
+                : preset.fitbit().dailyStepGoal();
         FitbitSnapshot fitbit = new FitbitSnapshot(
                 effectiveRequest.sleepHours() != null ? effectiveRequest.sleepHours() : preset.fitbit().sleepHours(),
                 effectiveRequest.hrvStressScore() != null ? effectiveRequest.hrvStressScore() : preset.fitbit().hrvStressScore(),
                 effectiveRequest.stepsToday() != null ? effectiveRequest.stepsToday() : preset.fitbit().stepsToday(),
+                effectiveDailyStepGoal,
                 preset.fitbit().restingHeartRateBpm(),
                 preset.fitbit().burnoutBanner()
         );
@@ -232,17 +256,21 @@ public class CourtService {
                 clientIp
         );
 
-        // 3. Bulbul v4 Flash — Synthesize prosecutor opening voice (Credit Shield cached for unmodified presets)
+        // 3. Bulbul v4 Flash — Synthesize persona-matched prosecutor opening voice
+        // In live mode, key cache by exact generated dialogue text so audio ALWAYS matches fresh Sarvam 105B text!
+        String resolvedSpeaker = sarvamAiClient.resolvePrimarySpeakerForPersona(effectiveRequest.speaker(), persona);
         String cacheKey = hasOverrides
                 ? null
-                : "opening:" + preset.id() + ":" + persona + ":" + languageCode
-                + ":" + firstNonBlank(effectiveRequest.speaker(), "default");
+                : sarvamAiClient.isLiveEnabled()
+                ? "opening-live:" + preset.id() + ":" + persona + ":" + languageCode + ":" + resolvedSpeaker + ":" + dialogue.content().hashCode()
+                : "opening:" + preset.id() + ":" + persona + ":" + languageCode + ":" + resolvedSpeaker;
 
         TtsResult audio = sarvamAiClient.synthesizeJudgeVoice(
                 caseId,
                 dialogue.content(),
                 languageCode,
                 effectiveRequest.speaker(),
+                persona,
                 cacheKey,
                 clientIp
         );
@@ -392,9 +420,9 @@ public class CourtService {
 
     public static String describePersona(String persona) {
         return switch (normalizePersona(persona)) {
-            case "dadaji" -> "Strict Indian Dadaji / Mom — blunt, witty, zero tolerance for wasted delivery fees and midnight junk";
-            case "coach" -> "Empathetic Walk-Out Coach — warm, practical, science-backed focus on sleep, HRV stress, and fresh-air resets";
-            default -> "Forensic CA Didi — sharp Hinglish auditor who quotes exact rupees, surge fees, and cross-app receipts";
+            case "dadaji" -> "Strict Indian Dadaji (elderly male grandfather) — blunt, witty, zero tolerance for wasted delivery fees and midnight junk; use warm stern grandfather male tone and grammar";
+            case "coach" -> "Empathetic Walk-Out Coach — warm, calm, practical, science-backed focus on sleep, HRV stress, and fresh-air resets";
+            default -> "Forensic CA Didi (sharp female Chartered Accountant older sister) — witty female Indian auditor using feminine Hindi/Marathi grammar (e.g. 'main bol rahi hoon', 'lock kar dungi') who quotes exact rupees, surge fees, and cross-app receipts";
         };
     }
 
@@ -414,15 +442,19 @@ public class CourtService {
         String evidenceText = evidence.stream()
                 .map(e -> e.sourceApp() + " " + e.timeAgoLabel() + ": " + e.summary() + " " + e.items())
                 .collect(Collectors.joining(" | "));
+        boolean healthyOrder = CourtroomService.isHealthyFoodCart(items);
         return "preset=" + presetId
                 + " | app=" + appName
                 + " | merchant=" + merchantName
                 + " | time=" + checkoutTime
                 + " | total_inr=" + cartTotal
+                + " | healthy_order=" + healthyOrder
                 + " | items=[" + itemText + "]"
                 + " | fitbit={sleep_hours=" + fitbit.sleepHours()
                 + ", hrv_stress=" + fitbit.hrvStressScore()
-                + ", steps=" + fitbit.stepsToday() + "}"
+                + ", steps=" + fitbit.stepsToday()
+                + ", daily_step_goal=" + fitbit.dailyStepGoal()
+                + ", remaining_steps=" + fitbit.remainingStepsForGoal() + "}"
                 + " | cross_app_evidence=[" + evidenceText + "]";
     }
 
@@ -442,6 +474,7 @@ public class CourtService {
                 || req.sleepHours() != null
                 || req.hrvStressScore() != null
                 || req.stepsToday() != null
+                || req.dailyStepGoal() != null
                 || (req.customItems() != null && !req.customItems().isEmpty())
                 || req.customEvidence() != null;
     }
@@ -473,20 +506,20 @@ public class CourtService {
             case "mr-IN" -> """
                     Respond STRICTLY in natural, sharp, witty conversational Marathi written in Devanagari script
                     (you may keep app/tech terms like Swiggy, Zomato, Zepto, Fitbit, stress, seconds in English).
-                    Write spoken currency/time cleanly in Marathi (e.g. '615 रुपये', '4.8 तास', '22 सेकंद') so text-to-speech pronounces it naturally.
+                    Write spoken currency and time words naturally in Marathi ('रुपये', 'तास', 'सेकंद') using ONLY the exact numbers from the current cart/Fitbit context.
                     """;
             case "mai-IN" -> """
                     Respond STRICTLY in authentic, witty conversational Maithili written in Devanagari script
                     (use genuine Maithili words & verbs such as अहाँक, टकाक, अछि, नै, कोना, बताउ, मंगबैत; keep app/tech names like Swiggy, Zomato, Zepto, Fitbit, stress in English).
-                    Write spoken currency/time cleanly in Maithili (e.g. '615 टका', '4.8 घंटा', '22 सेकंड') so text-to-speech pronounces it naturally.
+                    Write spoken currency and time words naturally in Maithili ('टका', 'घंटा', 'सेकंड') using ONLY the exact numbers from the current cart/Fitbit context.
                     """;
             case "en-IN" -> """
                     Respond STRICTLY in crisp, witty Indian English.
-                    Write spoken currency/time cleanly (e.g. '615 rupees', '4.8 hours', '22 seconds') so text-to-speech pronounces it naturally.
+                    Write spoken currency and time words naturally ('rupees', 'hours', 'seconds') using ONLY the exact numbers from the current cart/Fitbit context.
                     """;
             default -> """
                     Respond in punchy Hinglish (natural Indian English + Hindi words in Roman script).
-                    Write spoken currency/time cleanly (e.g. '615 rupaye', '4.8 ghante', '22 seconds') so text-to-speech pronounces it naturally.
+                    Write spoken currency and time words naturally ('rupaye', 'ghante', 'seconds') using ONLY the exact numbers from the current cart/Fitbit context.
                     """;
         };
     }
@@ -509,29 +542,29 @@ public class CourtService {
         String lang = normalizeLanguageCode(languageCode);
         if ("mr-IN".equals(lang)) {
             return String.format(
-                    "ऑर्डर, ऑर्डर! %s वाजता %s वर %d रुपयांची %s ऑर्डर? Fitbit वर stress %d/100 आणि झोप फक्त %.1f तास आहे—22 सेकंदांत तुझा बचाव सिद्ध कर!",
+                    "ऑर्डर, ऑर्डर! %s वाजता %s वर %d रुपयांची %s ऑर्डर? Fitbit वर stress %d/100 आणि झोप फक्त %.1f तास आहे—100 सेकंदांत तुझा बचाव सिद्ध कर!",
                     checkoutTime, appName, cartTotal, firstItem, fitbit.hrvStressScore(), fitbit.sleepHours()
             );
         }
         if ("mai-IN".equals(lang)) {
             return String.format(
-                    "ऑर्डर, ऑर्डर! %s बजे %s पर %d टकाक %s ऑर्डर? अहाँक Fitbit पर stress %d/100 आ नींद मात्र %.1f घंटा अछि—22 सेकंड मे अपन पक्ष साबित करू!",
+                    "ऑर्डर, ऑर्डर! %s बजे %s पर %d टकाक %s ऑर्डर? अहाँक Fitbit पर stress %d/100 आ नींद मात्र %.1f घंटा अछि—100 सेकंड मे अपन पक्ष साबित करू!",
                     checkoutTime, appName, cartTotal, firstItem, fitbit.hrvStressScore(), fitbit.sleepHours()
             );
         }
         return switch (persona) {
             case "dadaji" -> String.format(
-                    "%s baje %s se ₹%d ka %s?! Fitbit pe sirf %.1fh neend aur stress %d/100 dikh raha hai—ghar ka fridge check kiya ya seedha paisa phoonkna hai? 22 seconds mein jawab do!",
+                    "%s baje %s se ₹%d ka %s?! Fitbit pe sirf %.1fh neend aur stress %d/100 dikh raha hai—ghar ka fridge check kiya ya seedha paisa phoonkna hai? 100 seconds mein jawab do!",
                     checkoutTime, appName, cartTotal, firstItem, fitbit.sleepHours(), fitbit.hrvStressScore()
             );
             case "coach" -> String.format(
-                    "Pause for 22 seconds—your Fitbit shows %.1fh sleep and %d/100 HRV stress while checking out ₹%d on %s (%s). Tell me out loud: is this genuine hunger or fatigue?",
+                    "Pause for 100 seconds—your Fitbit shows %.1fh sleep and %d/100 HRV stress while checking out ₹%d on %s (%s). Tell me out loud: is this genuine hunger or fatigue?",
                     fitbit.sleepHours(), fitbit.hrvStressScore(), cartTotal, appName, firstItem
             );
             default -> preset != null && items.equals(preset.items()) && cartTotal == preset.totalInr()
                     ? preset.defaultProsecutorOpening()
                     : String.format(
-                    "Order, order! %s pe %s baje ₹%d ka %s checkout? Fitbit stress %d/100 hai aur sleep sirf %.1fh—22 seconds hain, apna case prove karo!",
+                    "Order, order! %s pe %s baje ₹%d ka %s checkout? Fitbit stress %d/100 hai aur sleep sirf %.1fh—100 seconds hain, apna case prove karo!",
                     appName, checkoutTime, cartTotal, firstItem, fitbit.hrvStressScore(), fitbit.sleepHours()
             );
         };

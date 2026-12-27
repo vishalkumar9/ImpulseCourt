@@ -8,6 +8,12 @@ import com.impulsecourt.service.CourtService.InterceptResponse;
 import com.impulsecourt.service.CourtroomService;
 import com.impulsecourt.service.CourtroomService.DefendTextRequest;
 import com.impulsecourt.service.CourtroomService.DefenseResponse;
+import com.impulsecourt.service.CourtroomService.WalkOutRequest;
+import com.impulsecourt.service.CourtroomService.WalkOutResponse;
+import com.impulsecourt.service.MayuraTranslationService;
+import com.impulsecourt.service.MayuraTranslationService.LocalizeVerdictRequest;
+import com.impulsecourt.service.MayuraTranslationService.LocalizedSavingsResponse;
+import com.impulsecourt.service.MayuraTranslationService.LocalizedVerdictResponse;
 import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.http.MediaType;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -27,10 +33,16 @@ public class CourtController {
 
     private final CourtService courtService;
     private final CourtroomService courtroomService;
+    private final MayuraTranslationService mayuraTranslationService;
 
-    public CourtController(CourtService courtService, CourtroomService courtroomService) {
+    public CourtController(
+            CourtService courtService,
+            CourtroomService courtroomService,
+            MayuraTranslationService mayuraTranslationService
+    ) {
         this.courtService = courtService;
         this.courtroomService = courtroomService;
+        this.mayuraTranslationService = mayuraTranslationService;
     }
 
     @PostMapping("/intercept")
@@ -79,9 +91,37 @@ public class CourtController {
         );
     }
 
+    @PostMapping("/walkout")
+    public WalkOutResponse completeWalkout(
+            @RequestBody WalkOutRequest request,
+            HttpServletRequest servletRequest
+    ) {
+        String clientIp = extractClientIp(servletRequest);
+        return courtroomService.completeWalkout(request, clientIp);
+    }
+
     @GetMapping("/guardrail")
     public GuardrailSummary getGuardrailState() {
         return courtroomService.getGuardrailSummary();
+    }
+
+    @GetMapping("/guardrail/localized")
+    public LocalizedSavingsResponse getLocalizedGuardrailState(
+            @RequestParam(value = "targetLanguage", defaultValue = "hi-IN") String targetLanguage,
+            @RequestParam(value = "mode", required = false) String mode,
+            HttpServletRequest servletRequest
+    ) {
+        String clientIp = extractClientIp(servletRequest);
+        return mayuraTranslationService.localizeGuardrailSummary(targetLanguage, mode, clientIp);
+    }
+
+    @PostMapping("/localize-verdict")
+    public LocalizedVerdictResponse localizeVerdict(
+            @RequestBody LocalizeVerdictRequest request,
+            HttpServletRequest servletRequest
+    ) {
+        String clientIp = extractClientIp(servletRequest);
+        return mayuraTranslationService.localizeVerdict(request, clientIp);
     }
 
     @PostMapping("/guardrail/reset")
