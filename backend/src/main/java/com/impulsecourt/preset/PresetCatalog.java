@@ -14,6 +14,8 @@ import java.util.Optional;
 @Component
 public class PresetCatalog {
 
+    public static final int DEFAULT_DAILY_STEP_GOAL = 8000;
+
     public record CartItem(
             String name,
             int quantity,
@@ -25,9 +27,34 @@ public class PresetCatalog {
             double sleepHours,
             int hrvStressScore,
             int stepsToday,
+            int dailyStepGoal,
             int restingHeartRateBpm,
             String burnoutBanner
-    ) {}
+    ) {
+        public FitbitSnapshot {
+            if (dailyStepGoal <= 0) {
+                dailyStepGoal = DEFAULT_DAILY_STEP_GOAL;
+            }
+        }
+
+        public FitbitSnapshot(
+                double sleepHours,
+                int hrvStressScore,
+                int stepsToday,
+                int restingHeartRateBpm,
+                String burnoutBanner
+        ) {
+            this(sleepHours, hrvStressScore, stepsToday, DEFAULT_DAILY_STEP_GOAL, restingHeartRateBpm, burnoutBanner);
+        }
+
+        public int remainingStepsForGoal() {
+            return Math.max(0, dailyStepGoal - stepsToday);
+        }
+
+        public boolean isDailyGoalMet() {
+            return stepsToday >= dailyStepGoal;
+        }
+    }
 
     public record CrossAppEvidence(
             String sourceApp,
@@ -99,7 +126,7 @@ public class PresetCatalog {
                                 List.of("Homestyle Rajma Chawal Bowl", "Buttermilk")
                         )
                 ),
-                "Order, order! Raat ke 12:42 baj rahe hain, tumhara Fitbit stress 88 pe hai aur sirf 4.9 ghante neend hui hai. ₹615 ka Biryani plus ₹89 Choco Lava cart hai, jabki 18 ghante pehle Zepto se paneer aur eggs aaye the! 22 seconds hain—batao yeh bhookh hai ya stress?"
+                "Order, order! Raat ke 12:42 baj rahe hain, tumhara Fitbit stress 88 pe hai aur sirf 4.9 ghante neend hui hai. ₹615 ka Biryani plus ₹89 Choco Lava cart hai, jabki 18 ghante pehle Zepto se paneer aur eggs aaye the! 100 seconds hain—batao yeh bhookh hai ya stress?"
         ));
 
         register(new ScenarioPreset(

@@ -1,0 +1,30 @@
+# Version control & local docs
+.git/
+.gitignore
+docs/
+README.md
+
+# Secrets & environment files
+.env
+.env.*
+!.env.example
+
+# IDE & OS metadata
+.vscode/
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
+
+# Local build outputs & H2 data
+backend/target/
+backend/data/
+data/
+*.mv.db
+*.trace.db
+*.log
+
+# Frontend dependencies & local dist
+client/node_modules/
+client/dist/
+client/.vite/

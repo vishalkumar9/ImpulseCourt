@@ -8,6 +8,7 @@ import type {
   InterceptResponse,
   PersonaId,
   ScenarioPreset,
+  WalkOutResponse,
 } from './types';
 
 async function parseJsonOrThrow<T>(res: Response): Promise<T> {
@@ -93,4 +94,27 @@ export async function defendWithVoice(params: {
     body: formData,
   });
   return parseJsonOrThrow<DefenseResponse>(res);
+}
+
+export async function completeWalkout(
+  caseId: string,
+  stepsCompleted: number,
+  options?: {
+    swapLocalAlternative?: boolean;
+    persona?: PersonaId;
+    languageCode?: string;
+  }
+): Promise<WalkOutResponse> {
+  const res = await fetch('/api/court/walkout', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      caseId,
+      stepsCompleted,
+      swapLocalAlternative: Boolean(options?.swapLocalAlternative),
+      persona: options?.persona ?? 'didi',
+      languageCode: options?.languageCode ?? 'hi-IN',
+    }),
+  });
+  return parseJsonOrThrow<WalkOutResponse>(res);
 }

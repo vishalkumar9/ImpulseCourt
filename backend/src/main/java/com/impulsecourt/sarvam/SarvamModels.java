@@ -62,6 +62,31 @@ public final class SarvamModels {
             String requestId
     ) {}
 
+    public record VisionParseResult(
+            String jobId,
+            String jobStatus,
+            String extractedText,
+            int pagesProcessed,
+            int pollAttempts,
+            long latencyMs,
+            ExecutionMode executionMode,
+            String model,
+            String endpoint
+    ) {}
+
+    public record TranslationResult(
+            String sourceText,
+            String translatedText,
+            String sourceLanguageCode,
+            String targetLanguageCode,
+            String mode,
+            long latencyMs,
+            ExecutionMode executionMode,
+            String model,
+            String endpoint,
+            String cacheKey
+    ) {}
+
     public record ProductSpec(
             String name,
             String category,
@@ -75,6 +100,7 @@ public final class SarvamModels {
             boolean openingAudioCacheEnabled,
             int cachedOpeningAudioEntries,
             List<String> cachedKeys,
-            int rateLimitPerMinute
+            int rateLimitPerMinute,
+            int cachedTranslationEntries
     ) {}
 }
