@@ -2,11 +2,13 @@ import { useEffect, useRef, useState } from 'react';
 import {
   ArrowRight,
   CheckCircle2,
+  Clock,
   Footprints,
   Gavel,
   Loader2,
   Lock,
   Mic,
+  RotateCcw,
   Scissors,
   Send,
   ShieldAlert,
@@ -29,14 +31,23 @@ interface CourtroomOverlayProps {
   defense: DefenseResponse | null;
   guardrail: GuardrailSummary | null;
   persona: PersonaId;
+  openingPersona: PersonaId;
+  defensePersona: PersonaId | null;
   languageCode: string;
   isSubmitting: boolean;
   onClose: () => void;
+  onRestartTrial: () => void;
   onCompletePayment: (amountInr: number) => void;
   onCompleteWalkout: (caseId: string, stepsCompleted: number) => Promise<void>;
   onSubmitTextDefense: (text: string, useCheatPass?: boolean) => Promise<void>;
   onSubmitVoiceDefense: (audioBlob: Blob, filename: string) => Promise<void>;
 }
+
+const QUICK_DEFENSE_CHIPS: Array<{ label: string; text: string }> = [
+  { label: 'Fridge khali hai', text: 'Fridge sach mein khali hai, simple dinner hai' },
+  { label: 'Office stress hai', text: 'Office ka bahut stress hai, deadline se thak gaya' },
+  { label: 'Trim junk add-ons', text: 'Dessert aur junk hata ke sirf essentials rakhta hoon' },
+];
 
 function personaTitle(persona: PersonaId): string {
   switch (persona) {
@@ -54,15 +65,19 @@ export function CourtroomOverlay({
   defense,
   guardrail,
   persona,
+  openingPersona,
+  defensePersona,
   languageCode,
   isSubmitting,
   onClose,
+  onRestartTrial,
   onCompletePayment,
   onCompleteWalkout,
   onSubmitTextDefense,
   onSubmitVoiceDefense,
 }: CourtroomOverlayProps) {
-  const [secondsLeft, setSecondsLeft] = useState(intercept.defenseWindowSeconds || 22);
+  const defenseWindow = intercept.defenseWindowSeconds || 100;
+  const [secondsLeft, setSecondsLeft] = useState(defenseWindow);
   const [typedExcuse, setTypedExcuse] = useState('');
   const [isRecording, setIsRecording] = useState(false);
   const [recordSeconds, setRecordSeconds] = useState(0);
@@ -146,14 +161,14 @@ export function CourtroomOverlay({
     ? 'UNDER REVIEW'
     : 'LOW CRAVING (<30%)';
 
-  // 22-second courtroom countdown ring
+  // 100-second courtroom countdown ring
   useEffect(() => {
-    setSecondsLeft(intercept.defenseWindowSeconds || 22);
+    setSecondsLeft(defenseWindow);
     const id = window.setInterval(() => {
       setSecondsLeft((prev) => (prev <= 1 ? 0 : prev - 1));
     }, 1000);
     return () => window.clearInterval(id);
-  }, [intercept.caseId, intercept.defenseWindowSeconds]);
+  }, [intercept.caseId, defenseWindow]);
 
   // Auto-play Bulbul v4 Flash audio on new indictment or verdict
   useEffect(() => {
@@ -259,10 +274,16 @@ export function CourtroomOverlay({
     }
   };
 
+  const isCravingLocked = defense?.verdictCode === 'CRAVING_LOCK';
+  const isWindowExpired = secondsLeft === 0 && !canProceedToPayment;
+  const inputsDisabled = isSubmitting || isRecording || isCravingLocked || isWindowExpired;
+  const showDefenseDock = !canProceedToPayment || (intercept.cheatPassEligible && !defense);
+  const displayedPersona: PersonaId = defense ? (defensePersona ?? persona) : openingPersona;
+
   const handleTextFormSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const cleaned = typedExcuse.trim();
-    if (!cleaned || isSubmitting) return;
+    if (!cleaned || inputsDisabled) return;
     setTypedExcuse('');
     void onSubmitTextDefense(cleaned, false);
   };
@@ -270,7 +291,7 @@ export function CourtroomOverlay({
   // SVG countdown ring geometry
   const ringRadius = 17;
   const ringCircumference = 2 * Math.PI * ringRadius;
-  const ringRatio = secondsLeft / (intercept.defenseWindowSeconds || 22);
+  const ringRatio = secondsLeft / defenseWindow;
   const ringDashOffset = ringCircumference * (1 - Math.max(0, Math.min(1, ringRatio)));
 
   const meterColor =
@@ -299,7 +320,7 @@ export function CourtroomOverlay({
 
   return (
     <div className="absolute inset-0 z-20 bg-white/98 backdrop-blur-md flex flex-col animate-sheet-up">
-      {/* Overlay Header with 22s SVG Countdown Ring */}
+      {/* Overlay Header with 100s SVG Countdown Ring */}
       <div className="px-3.5 pt-3 pb-2.5 border-b border-slate-200 bg-slate-50/80 flex items-center justify-between gap-2 shrink-0">
         <div className="flex items-center gap-2.5 min-w-0">
           <div className="relative w-10 h-10 flex items-center justify-center shrink-0">
@@ -317,7 +338,7 @@ export function CourtroomOverlay({
                 cy="21"
                 r={ringRadius}
                 fill="none"
-                stroke={secondsLeft <= 6 ? '#e11d48' : secondsLeft <= 12 ? '#d97706' : '#4f46e5'}
+                stroke={secondsLeft <= 15 ? '#e11d48' : secondsLeft <= 35 ? '#d97706' : '#4f46e5'}
                 strokeWidth="3.2"
                 strokeLinecap="round"
                 strokeDasharray={ringCircumference}
@@ -325,7 +346,7 @@ export function CourtroomOverlay({
                 className="transition-all duration-700"
               />
             </svg>
-            <span className="absolute font-mono font-bold text-[11px] text-slate-800">
+            <span className="absolute font-mono font-bold text-[10px] text-slate-800">
               {secondsLeft}s
             </span>
           </div>
@@ -357,9 +378,9 @@ export function CourtroomOverlay({
       <div className="flex-1 overflow-y-auto phone-scroll p-3 space-y-2.5">
         {/* Live Sarvam Prism Craving Meter */}
         <div className={`p-3 rounded-xl border space-y-2 shadow-2xs ${meterColor.cardBorder}`}>
-          <div className="flex items-center justify-between text-[11px] gap-2">
-            <span className="font-bold text-slate-700 truncate">
-              Sarvam Prism Craving Meter{' '}
+          <div className="flex flex-wrap items-center justify-between text-[11px] gap-x-2 gap-y-1">
+            <span className="font-bold text-slate-700 flex items-center gap-1 flex-wrap">
+              <span>Sarvam Prism Craving Meter</span>
               <span className="font-mono font-normal text-slate-500">
                 ({activePrism.latencyMs}ms)
               </span>
@@ -409,9 +430,16 @@ export function CourtroomOverlay({
         {/* Bulbul v4 Flash Prosecutor Speech Bubble */}
         <div className="p-3 rounded-xl bg-indigo-50/70 border border-indigo-200 space-y-2">
           <div className="flex items-center justify-between gap-2 text-[11px]">
-            <span className="font-bold text-indigo-800 truncate">
-              {personaTitle(persona)} • Bulbul v4 ({activeAudio.executionMode})
-            </span>
+            <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+              <span className="font-bold text-indigo-800">
+                {personaTitle(displayedPersona)} • Bulbul v4 ({activeAudio.executionMode})
+              </span>
+              {displayedPersona !== persona && (
+                <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-200 font-semibold">
+                  Next turn: {personaTitle(persona)}
+                </span>
+              )}
+            </div>
             <div className="flex items-center gap-2 shrink-0">
               {isSpeaking && (
                 <div
@@ -473,8 +501,6 @@ export function CourtroomOverlay({
             requiredSteps={requiredWalkSteps}
             walkSteps={walkSteps}
             onChangeWalkSteps={setWalkSteps}
-            onCompletePayment={handleCompleteNow}
-            payableAmount={payableAmount}
           />
         )}
 
@@ -485,15 +511,61 @@ export function CourtroomOverlay({
         )}
       </div>
 
-      {/* Bottom Interactive Defense Dock (hidden automatically once checkout is unlocked / ready to pay) */}
-      {!canProceedToPayment && (
+      {/* Bottom Interactive Defense Dock */}
+      {showDefenseDock && (
         <div className="p-3 border-t border-slate-200 bg-slate-50 space-y-2 shrink-0">
+          {isWindowExpired && (
+            <div className="p-2 rounded-xl bg-rose-50 border border-rose-200 flex items-center justify-between gap-2 text-[11px] text-rose-800">
+              <span className="font-bold flex items-center gap-1.5">
+                <Clock className="w-3.5 h-3.5 text-rose-600 shrink-0" />
+                Defense Window Expired — Checkout Paused
+              </span>
+              <button
+                type="button"
+                onClick={onRestartTrial}
+                className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold flex items-center gap-1 shrink-0 cursor-pointer"
+              >
+                <RotateCcw className="w-3 h-3" />
+                Restart Trial
+              </button>
+            </div>
+          )}
+
+          {isCravingLocked && !isWindowExpired && (
+            <div className="p-2 rounded-xl bg-rose-50 border border-rose-200 flex items-center gap-1.5 text-[11px] text-rose-800 font-semibold">
+              <Lock className="w-3.5 h-3.5 text-rose-600 shrink-0" />
+              <span>
+                Locked for {defense?.cooldownMinutes ?? 45} min — Mic &amp; text defenses disabled.
+                {passesLeft > 0
+                  ? ' Use Weekly Cheat Pass below or wait out cooldown.'
+                  : ' Wait out cooldown until Monday reset.'}
+              </span>
+            </div>
+          )}
+
+          {/* Quick Defense Chips */}
+          {!isCravingLocked && !isWindowExpired && (
+            <div className="flex flex-wrap gap-1">
+              {QUICK_DEFENSE_CHIPS.map((chip) => (
+                <button
+                  key={chip.label}
+                  type="button"
+                  disabled={inputsDisabled}
+                  onClick={() => void onSubmitTextDefense(chip.text, false)}
+                  className="px-2 py-1 rounded-lg bg-white hover:bg-indigo-50 border border-slate-200 hover:border-indigo-300 text-[10px] font-semibold text-slate-700 hover:text-indigo-700 disabled:opacity-45 transition cursor-pointer"
+                >
+                  {chip.label}
+                </button>
+              ))}
+            </div>
+          )}
+
           <div className="flex items-center gap-2">
             <button
               type="button"
-              disabled={isSubmitting}
+              disabled={isSubmitting || isCravingLocked || isWindowExpired}
               onClick={isRecording ? stopVoiceRecording : () => void startVoiceRecording()}
-              className={`flex-1 py-2.5 px-3 rounded-xl font-bold text-xs flex items-center justify-center gap-2 transition cursor-pointer disabled:opacity-60 ${
+              className={`flex-1 py-2.5 px-3 rounded-xl font-bold text-xs flex items-center justify-center gap-2 transition cursor-pointer disabled:opacity-50 ${
                 isRecording
                   ? 'bg-rose-600 hover:bg-rose-700 text-white animate-mic-ripple'
                   : 'bg-indigo-600 hover:bg-indigo-700 text-white shadow-xs'
@@ -521,16 +593,24 @@ export function CourtroomOverlay({
           {/* Typed Defense Input */}
           <form onSubmit={handleTextFormSubmit} className="flex items-center gap-1.5">
             <input
+              id="defense-text-input"
+              name="defenseText"
               type="text"
               value={typedExcuse}
               onChange={(e) => setTypedExcuse(e.target.value)}
-              disabled={isSubmitting || isRecording}
-              placeholder="Or type your defense..."
-              className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg bg-white border border-slate-300 text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-indigo-500"
+              disabled={inputsDisabled}
+              placeholder={
+                isCravingLocked
+                  ? 'Locked for 45 min...'
+                  : isWindowExpired
+                  ? 'Window expired — tap Restart Trial'
+                  : 'Or type your defense...'
+              }
+              className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg bg-white border border-slate-300 text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-indigo-500 disabled:bg-slate-100 disabled:text-slate-400"
             />
             <button
               type="submit"
-              disabled={isSubmitting || isRecording || !typedExcuse.trim()}
+              disabled={inputsDisabled || !typedExcuse.trim()}
               className="p-2 rounded-lg bg-white hover:bg-indigo-600 text-slate-700 hover:text-white border border-slate-300 disabled:opacity-40 transition cursor-pointer"
               aria-label="Send typed defense"
             >
@@ -541,7 +621,7 @@ export function CourtroomOverlay({
           {/* 1/Week Golden Cheat / Party Pass Button */}
           <button
             type="button"
-            disabled={isSubmitting || isRecording}
+            disabled={isSubmitting || isRecording || isWindowExpired || (isCravingLocked && passesLeft <= 0)}
             onClick={() =>
               void onSubmitTextDefense('Redeeming my 1/Week Golden Cheat & Party Pass', true)
             }
@@ -573,8 +653,6 @@ function VerdictCard({
   requiredSteps,
   walkSteps,
   onChangeWalkSteps,
-  onCompletePayment,
-  payableAmount,
 }: {
   defense: DefenseResponse;
   initialStress: number;
@@ -583,8 +661,6 @@ function VerdictCard({
   requiredSteps: number;
   walkSteps: number;
   onChangeWalkSteps: (steps: number) => void;
-  onCompletePayment: () => void;
-  payableAmount: number;
 }) {
   // Card 1: CRAVING_LOCK
   if (defense.verdictCode === 'CRAVING_LOCK') {
@@ -657,6 +733,8 @@ function VerdictCard({
             </span>
           </div>
           <input
+            id="walkout-steps-slider"
+            name="walkSteps"
             type="range"
             min={0}
             max={safeRequired}
@@ -671,17 +749,6 @@ function VerdictCard({
             {dailyStepGoal.toLocaleString()}-step Fitbit daily goal — unlocks checkout below 30%!
           </div>
         </div>
-
-        {walkDone && (
-          <button
-            type="button"
-            onClick={onCompletePayment}
-            className="w-full py-2 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs flex items-center justify-center gap-1.5 transition cursor-pointer"
-          >
-            <CheckCircle2 className="w-3.5 h-3.5" />
-            Fitbit Daily Goal Complete — Proceed &amp; Pay ₹{payableAmount}
-          </button>
-        )}
       </div>
     );
   }
@@ -714,14 +781,6 @@ function VerdictCard({
             </span>
           </div>
         )}
-        <button
-          type="button"
-          onClick={onCompletePayment}
-          className="w-full py-2 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs flex items-center justify-center gap-1.5 transition cursor-pointer"
-        >
-          <CheckCircle2 className="w-3.5 h-3.5" />
-          Pay Trimmed Essentials (₹{payableAmount})
-        </button>
       </div>
     );
   }

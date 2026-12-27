@@ -211,13 +211,35 @@ public class CourtService {
         int effectiveDailyStepGoal = (effectiveRequest.dailyStepGoal() != null && effectiveRequest.dailyStepGoal() > 0)
                 ? effectiveRequest.dailyStepGoal()
                 : preset.fitbit().dailyStepGoal();
+        double effectiveSleep = effectiveRequest.sleepHours() != null
+                ? effectiveRequest.sleepHours()
+                : preset.fitbit().sleepHours();
+        int effectiveStress = effectiveRequest.hrvStressScore() != null
+                ? effectiveRequest.hrvStressScore()
+                : preset.fitbit().hrvStressScore();
+        int effectiveSteps = effectiveRequest.stepsToday() != null
+                ? effectiveRequest.stepsToday()
+                : preset.fitbit().stepsToday();
+        int effectiveRestingHr = hasOverrides
+                ? (effectiveStress >= 70 ? 82 : 64)
+                : preset.fitbit().restingHeartRateBpm();
+        String effectiveBurnoutBanner = hasOverrides
+                ? buildDynamicBurnoutBanner(effectiveSleep, effectiveStress, effectiveSteps)
+                : preset.fitbit().burnoutBanner();
+        int effectiveHealthierAlternativeInr = hasOverrides
+                ? Math.min(120, Math.max(50, (int) Math.round(cartTotal * 0.25)))
+                : preset.healthierLocalAlternativeInr();
+        String effectiveSuggestedAlternativeLabel = hasOverrides
+                ? buildDynamicSuggestedAlternative(effectiveHealthierAlternativeInr, evidence)
+                : preset.suggestedAlternativeLabel();
+
         FitbitSnapshot fitbit = new FitbitSnapshot(
-                effectiveRequest.sleepHours() != null ? effectiveRequest.sleepHours() : preset.fitbit().sleepHours(),
-                effectiveRequest.hrvStressScore() != null ? effectiveRequest.hrvStressScore() : preset.fitbit().hrvStressScore(),
-                effectiveRequest.stepsToday() != null ? effectiveRequest.stepsToday() : preset.fitbit().stepsToday(),
+                effectiveSleep,
+                effectiveStress,
+                effectiveSteps,
                 effectiveDailyStepGoal,
-                preset.fitbit().restingHeartRateBpm(),
-                preset.fitbit().burnoutBanner()
+                effectiveRestingHr,
+                effectiveBurnoutBanner
         );
 
         String caseId = "CASE-" + UUID.randomUUID().toString().substring(0, 8).toUpperCase();
@@ -295,8 +317,8 @@ public class CourtService {
                 merchantName,
                 checkoutTime,
                 cartTotal,
-                preset.healthierLocalAlternativeInr(),
-                preset.suggestedAlternativeLabel(),
+                effectiveHealthierAlternativeInr,
+                effectiveSuggestedAlternativeLabel,
                 preset.cheatPassEligible(),
                 items,
                 fitbit,
@@ -316,8 +338,8 @@ public class CourtService {
                 checkoutTime,
                 cartTotal,
                 DEFENSE_WINDOW_SECONDS,
-                preset.healthierLocalAlternativeInr(),
-                preset.suggestedAlternativeLabel(),
+                effectiveHealthierAlternativeInr,
+                effectiveSuggestedAlternativeLabel,
                 preset.cheatPassEligible(),
                 items,
                 fitbit,
@@ -552,6 +574,22 @@ public class CourtService {
                     checkoutTime, appName, cartTotal, firstItem, fitbit.hrvStressScore(), fitbit.sleepHours()
             );
         }
+        if ("en-IN".equals(lang)) {
+            return switch (persona) {
+                case "dadaji" -> String.format(
+                        "Ordering %s for ₹%d on %s at %s?! Your Fitbit shows %.1fh sleep and %d/100 stress—check the kitchen first or defend this spend in 100 seconds!",
+                        firstItem, cartTotal, appName, checkoutTime, fitbit.sleepHours(), fitbit.hrvStressScore()
+                );
+                case "coach" -> String.format(
+                        "Pause for 100 seconds—your Fitbit shows %.1fh sleep and %d/100 HRV stress while checking out ₹%d on %s (%s). Tell me out loud: is this genuine hunger or fatigue?",
+                        fitbit.sleepHours(), fitbit.hrvStressScore(), cartTotal, appName, firstItem
+                );
+                default -> String.format(
+                        "Order, order! Checking out %s for ₹%d on %s at %s? Your Fitbit shows %.1fh sleep and %d/100 stress—you have 100 seconds to prove your case!",
+                        firstItem, cartTotal, appName, checkoutTime, fitbit.sleepHours(), fitbit.hrvStressScore()
+                );
+            };
+        }
         return switch (persona) {
             case "dadaji" -> String.format(
                     "%s baje %s se ₹%d ka %s?! Fitbit pe sirf %.1fh neend aur stress %d/100 dikh raha hai—ghar ka fridge check kiya ya seedha paisa phoonkna hai? 100 seconds mein jawab do!",
@@ -576,6 +614,33 @@ public class CourtService {
         } catch (JsonProcessingException ex) {
             return null;
         }
+    }
+
+    private static String buildDynamicBurnoutBanner(double sleepHours, int hrvStressScore, int stepsToday) {
+        if (hrvStressScore >= 70 && sleepHours < 5.5) {
+            return String.format(Locale.ROOT, "Severe sleep debt (%.1fh) + elevated stress (%d/100)", sleepHours, hrvStressScore);
+        }
+        if (hrvStressScore >= 70) {
+            return String.format(Locale.ROOT, "Elevated HRV stress (%d/100) with %.1fh sleep & %,d steps", hrvStressScore, sleepHours, stepsToday);
+        }
+        if (sleepHours < 5.5) {
+            return String.format(Locale.ROOT, "Sleep debt detected (%.1fh sleep, Stress %d/100)", sleepHours, hrvStressScore);
+        }
+        return String.format(Locale.ROOT, "Recovered & balanced (%.1fh sleep, %,d steps, Stress %d/100)", sleepHours, stepsToday, hrvStressScore);
+    }
+
+    private static String buildDynamicSuggestedAlternative(int localAlternativeInr, List<CrossAppEvidence> evidence) {
+        if (evidence != null) {
+            for (CrossAppEvidence e : evidence) {
+                if (e != null && e.sourceApp() != null) {
+                    String app = e.sourceApp().toLowerCase(Locale.ROOT);
+                    if (app.contains("zepto") || app.contains("blinkit") || app.contains("instamart")) {
+                        return "Home meal from your recent " + e.sourceApp() + " groceries or ₹" + localAlternativeInr + " local swap";
+                    }
+                }
+            }
+        }
+        return "Quick ₹" + localAlternativeInr + " local alternative or simple home meal";
     }
 
     private static String firstNonBlank(String candidate, String fallback) {

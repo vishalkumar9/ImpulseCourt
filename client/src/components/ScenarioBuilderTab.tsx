@@ -2,14 +2,23 @@ import { useState } from 'react';
 import {
   Activity,
   ArrowRight,
+  Camera,
   CheckCircle2,
+  Loader2,
   Plus,
   Receipt,
   Sliders,
   Sparkles,
   Trash2,
+  Upload,
 } from 'lucide-react';
-import type { CartItem, CrossAppEvidence, ScenarioPreset } from '../types';
+import { parseCartScreenshot } from '../api';
+import type {
+  CartItem,
+  CrossAppEvidence,
+  ScenarioPreset,
+  VisionCartParseResponse,
+} from '../types';
 
 interface ScenarioBuilderTabProps {
   presets: ScenarioPreset[];
@@ -26,7 +35,7 @@ const SCENARIO_HINTS: Record<string, { tag: string; color: string }> = {
     color: 'text-rose-700 bg-rose-50 border-rose-200',
   },
   'zomato-office-stress-binge': {
-    tag: '200-Step Walk-Out Stress Reset',
+    tag: 'Fitbit Daily Goal Stress Reset',
     color: 'text-sky-700 bg-sky-50 border-sky-200',
   },
   'zepto-late-night-snacks': {
@@ -59,6 +68,44 @@ const SAMPLE_ZOMATO_RECEIPT: CrossAppEvidence = {
   items: ['Paneer Rice Bowl', 'Masala Chaas'],
 };
 
+const IMPULSE_COMFORT_TAGS = new Set([
+  'indulgence-dessert',
+  'mindless-snack',
+  'sugar-spike',
+  'midnight-caffeine',
+  'comfort-carb',
+  'group-share',
+  'padding',
+  'impulse-addon',
+]);
+
+const HEALTHY_ESSENTIAL_TAGS = new Set([
+  'essential-grocery',
+  'clean-meal',
+  'homestyle-meal',
+  'healthy-meal',
+]);
+
+function itemBadgeInfo(tag: string): { label: string; classes: string } {
+  const lower = tag.toLowerCase();
+  if (IMPULSE_COMFORT_TAGS.has(lower)) {
+    return {
+      label: 'Impulse / Comfort Add-on',
+      classes: 'bg-amber-50 text-amber-800 border border-amber-200',
+    };
+  }
+  if (HEALTHY_ESSENTIAL_TAGS.has(lower)) {
+    return {
+      label: 'Healthy / Essential',
+      classes: 'bg-emerald-50 text-emerald-700 border border-emerald-200',
+    };
+  }
+  return {
+    label: 'Regular Meal',
+    classes: 'bg-slate-100 text-slate-700 border border-slate-200',
+  };
+}
+
 export function ScenarioBuilderTab({
   presets,
   selectedPresetId,
@@ -67,6 +114,17 @@ export function ScenarioBuilderTab({
   onSelectPresetAndSimulate,
   onApplyCustomScenario,
 }: ScenarioBuilderTabProps) {
+  const baseZeptoReceipt = initialCustomBase.crossAppEvidence.find((e) => {
+    const app = e.sourceApp.toLowerCase();
+    return app.includes('zepto') || app.includes('blinkit') || app.includes('instamart');
+  });
+  const baseMealReceipt = initialCustomBase.crossAppEvidence.find((e) => {
+    const app = e.sourceApp.toLowerCase();
+    return app.includes('zomato') || app.includes('swiggy');
+  });
+  const effectiveZeptoReceipt = baseZeptoReceipt ?? SAMPLE_ZEPTO_RECEIPT;
+  const effectiveMealReceipt = baseMealReceipt ?? SAMPLE_ZOMATO_RECEIPT;
+
   const [appName, setAppName] = useState<'Swiggy' | 'Zomato' | 'Zepto'>(
     initialCustomBase.appName.toLowerCase().includes('zomato')
       ? 'Zomato'
@@ -83,23 +141,53 @@ export function ScenarioBuilderTab({
   const [hrvStressScore, setHrvStressScore] = useState(initialCustomBase.fitbit.hrvStressScore);
   const [stepsToday, setStepsToday] = useState(initialCustomBase.fitbit.stepsToday);
 
-  const [includeZeptoGroceries, setIncludeZeptoGroceries] = useState(
-    initialCustomBase.crossAppEvidence.some((e) => e.sourceApp.toLowerCase().includes('zepto'))
-  );
-  const [includeEarlierMeal, setIncludeEarlierMeal] = useState(
-    initialCustomBase.crossAppEvidence.some(
-      (e) =>
-        e.sourceApp.toLowerCase().includes('zomato') ||
-        e.sourceApp.toLowerCase().includes('swiggy')
-    )
-  );
+  const [includeZeptoGroceries, setIncludeZeptoGroceries] = useState(Boolean(baseZeptoReceipt));
+  const [includeEarlierMeal, setIncludeEarlierMeal] = useState(Boolean(baseMealReceipt));
 
   const [newItemName, setNewItemName] = useState('');
   const [newItemPrice, setNewItemPrice] = useState('120');
-  const [newItemIsImpulse, setNewItemIsImpulse] = useState(false);
+  const [newItemTag, setNewItemTag] = useState<'heavy-meal' | 'homestyle-meal' | 'indulgence-dessert'>('heavy-meal');
 
-  const itemSubtotal = items.reduce((sum, item) => sum + item.priceInr * item.quantity, 0);
+  const [isScanningVision, setIsScanningVision] = useState(false);
+  const [visionError, setVisionError] = useState<string | null>(null);
+  const [visionResult, setVisionResult] = useState<VisionCartParseResponse | null>(null);
+
+  // priceInr is already the line total (matching PresetCatalog and MockDeliveryApp)
+  const itemSubtotal = items.reduce((sum, item) => sum + item.priceInr, 0);
   const computedTotal = itemSubtotal + Math.max(0, feesAndSurgeInr);
+
+  const handleVisionUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setIsScanningVision(true);
+    setVisionError(null);
+    try {
+      const parsed = await parseCartScreenshot(file, {
+        language: 'en-IN',
+        sleepHours,
+        hrvStressScore,
+        stepsToday,
+      });
+      setVisionResult(parsed);
+      const parsedApp = parsed.detectedAppName.toLowerCase().includes('zomato')
+        ? 'Zomato'
+        : parsed.detectedAppName.toLowerCase().includes('zepto') ||
+          parsed.detectedAppName.toLowerCase().includes('blinkit')
+        ? 'Zepto'
+        : 'Swiggy';
+      setAppName(parsedApp);
+      setMerchantName(parsed.merchantName);
+      setCheckoutTimeLabel(parsed.checkoutTimeLabel);
+      setFeesAndSurgeInr(parsed.feesAndSurgeInr);
+      setItems(parsed.items);
+      onApplyCustomScenario(parsed.scenario);
+    } catch (err) {
+      setVisionError(err instanceof Error ? err.message : 'Sarvam Vision OCR failed');
+    } finally {
+      setIsScanningVision(false);
+      e.target.value = '';
+    }
+  };
 
   const handleAddItem = () => {
     const trimmed = newItemName.trim();
@@ -111,7 +199,7 @@ export function ScenarioBuilderTab({
         name: trimmed,
         quantity: 1,
         priceInr: price,
-        tag: newItemIsImpulse ? 'indulgence-dessert' : 'homestyle-meal',
+        tag: newItemTag,
       },
     ]);
     setNewItemName('');
@@ -171,8 +259,8 @@ export function ScenarioBuilderTab({
 
   const handleApplyCustom = () => {
     const customEvidence: CrossAppEvidence[] = [];
-    if (includeZeptoGroceries) customEvidence.push(SAMPLE_ZEPTO_RECEIPT);
-    if (includeEarlierMeal) customEvidence.push(SAMPLE_ZOMATO_RECEIPT);
+    if (includeZeptoGroceries) customEvidence.push(effectiveZeptoReceipt);
+    if (includeEarlierMeal) customEvidence.push(effectiveMealReceipt);
 
     const basePresetId =
       computedTotal <= 240 && customEvidence.length === 0
@@ -304,11 +392,77 @@ export function ScenarioBuilderTab({
           </div>
         </div>
 
+        {/* 0. Sarvam Vision Cart Screenshot Upload (POST /api/vision/parse-cart) */}
+        <div className="p-4 rounded-2xl bg-indigo-50/60 border border-indigo-200 space-y-2.5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="font-bold text-indigo-950 flex items-center gap-1.5">
+                <Camera className="w-4 h-4 text-indigo-600" />
+                Sarvam Vision — Upload Real Cart Screenshot (OCR)
+              </div>
+              <p className="text-[11px] text-indigo-900/75 mt-0.5">
+                Upload a Swiggy, Zomato, Zepto, or Amazon cart screenshot (PNG/JPG/WEBP/PDF) to
+                parse items &amp; fees and immediately load into the Virtual Phone.
+              </p>
+            </div>
+            <label
+              htmlFor="vision-screenshot-upload"
+              className={`px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold flex items-center gap-1.5 shadow-xs transition cursor-pointer shrink-0 ${
+                isScanningVision ? 'opacity-60 pointer-events-none' : ''
+              }`}
+            >
+              {isScanningVision ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  Parsing via Sarvam Vision...
+                </>
+              ) : (
+                <>
+                  <Upload className="w-3.5 h-3.5" />
+                  Upload Cart Screenshot
+                </>
+              )}
+              <input
+                id="vision-screenshot-upload"
+                name="screenshotFile"
+                type="file"
+                accept=".png,.jpg,.jpeg,.webp,.pdf"
+                disabled={isScanningVision}
+                onChange={(e) => void handleVisionUpload(e)}
+                className="sr-only"
+              />
+            </label>
+          </div>
+
+          {visionError && (
+            <div className="p-2 rounded-lg bg-rose-50 border border-rose-200 text-[11px] text-rose-700">
+              {visionError}
+            </div>
+          )}
+
+          {visionResult && (
+            <div className="p-2.5 rounded-xl bg-white border border-indigo-200 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <span className="text-slate-700">
+                <strong className="text-indigo-700">Vision Parsed:</strong>{' '}
+                {visionResult.detectedAppName} • {visionResult.merchantName} (
+                {visionResult.items.length} items, ₹{visionResult.totalInr},{' '}
+                {visionResult.lazinessTaxPercent}% fees)
+              </span>
+              <span className="font-mono text-[10px] px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200">
+                {visionResult.vision.model} • {visionResult.vision.executionMode} (
+                {visionResult.vision.latencyMs}ms)
+              </span>
+            </div>
+          )}
+        </div>
+
         {/* 1. App, Merchant, Checkout Time & Fees */}
         <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 text-xs">
-          <label className="space-y-1">
+          <label htmlFor="custom-app-name" className="space-y-1">
             <span className="font-semibold text-slate-700">Delivery App</span>
             <select
+              id="custom-app-name"
+              name="appName"
               value={appName}
               onChange={(e) => setAppName(e.target.value as 'Swiggy' | 'Zomato' | 'Zepto')}
               className="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-slate-900 focus:outline-none focus:border-indigo-500"
@@ -319,9 +473,11 @@ export function ScenarioBuilderTab({
             </select>
           </label>
 
-          <label className="space-y-1 sm:col-span-2">
+          <label htmlFor="custom-merchant-name" className="space-y-1 sm:col-span-2">
             <span className="font-semibold text-slate-700">Restaurant / Dark Store</span>
             <input
+              id="custom-merchant-name"
+              name="merchantName"
               type="text"
               value={merchantName}
               onChange={(e) => setMerchantName(e.target.value)}
@@ -330,9 +486,11 @@ export function ScenarioBuilderTab({
             />
           </label>
 
-          <label className="space-y-1">
+          <label htmlFor="custom-checkout-time" className="space-y-1">
             <span className="font-semibold text-slate-700">Checkout Time</span>
             <input
+              id="custom-checkout-time"
+              name="checkoutTimeLabel"
               type="text"
               value={checkoutTimeLabel}
               onChange={(e) => setCheckoutTimeLabel(e.target.value)}
@@ -349,9 +507,11 @@ export function ScenarioBuilderTab({
               Custom Cart Items (Subtotal ₹{itemSubtotal} + Fees ₹{feesAndSurgeInr} ={' '}
               <span className="text-indigo-700 font-mono">₹{computedTotal}</span>)
             </span>
-            <label className="flex items-center gap-1.5">
+            <label htmlFor="custom-fees-surge" className="flex items-center gap-1.5">
               <span className="text-slate-600">Fees/Surge (₹):</span>
               <input
+                id="custom-fees-surge"
+                name="feesAndSurgeInr"
                 type="number"
                 min={0}
                 max={500}
@@ -363,57 +523,50 @@ export function ScenarioBuilderTab({
           </div>
 
           <div className="space-y-1.5">
-            {items.map((item, idx) => (
-              <div
-                key={`${item.name}-${idx}`}
-                className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-white border border-slate-200"
-              >
-                <div className="min-w-0">
-                  <span className="font-semibold text-slate-800">{item.name}</span>{' '}
-                  <span
-                    className={`text-[10px] px-1.5 py-0.5 rounded ml-1 ${
-                      item.tag === 'indulgence-dessert' ||
-                      item.tag === 'mindless-snack' ||
-                      item.tag === 'sugar-spike' ||
-                      item.tag === 'midnight-caffeine'
-                        ? 'bg-amber-50 text-amber-800 border border-amber-200'
-                        : 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                    }`}
-                  >
-                    {item.tag === 'indulgence-dessert' ||
-                    item.tag === 'mindless-snack' ||
-                    item.tag === 'sugar-spike' ||
-                    item.tag === 'midnight-caffeine'
-                      ? 'Impulse / Dessert Add-on'
-                      : 'Primary Essential'}
-                  </span>
+            {items.map((item, idx) => {
+              const badge = itemBadgeInfo(item.tag);
+              return (
+                <div
+                  key={`${item.name}-${idx}`}
+                  className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-white border border-slate-200"
+                >
+                  <div className="min-w-0">
+                    <span className="font-semibold text-slate-800">{item.name}</span>{' '}
+                    <span className={`text-[10px] px-1.5 py-0.5 rounded ml-1 ${badge.classes}`}>
+                      {badge.label}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <span className="font-mono font-bold text-slate-900">₹{item.priceInr}</span>
+                    <button
+                      type="button"
+                      disabled={items.length <= 1}
+                      onClick={() => handleRemoveItem(idx)}
+                      aria-label={`Remove ${item.name}`}
+                      className="p-1 rounded-md text-slate-400 hover:text-rose-600 disabled:opacity-30 cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
                 </div>
-                <div className="flex items-center gap-2 shrink-0">
-                  <span className="font-mono font-bold text-slate-900">₹{item.priceInr}</span>
-                  <button
-                    type="button"
-                    disabled={items.length <= 1}
-                    onClick={() => handleRemoveItem(idx)}
-                    aria-label={`Remove ${item.name}`}
-                    className="p-1 rounded-md text-slate-400 hover:text-rose-600 disabled:opacity-30 cursor-pointer"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
 
           {/* Add New Item Row */}
           <div className="flex flex-wrap items-center gap-2 pt-1">
             <input
+              id="custom-new-item-name"
+              name="newItemName"
               type="text"
               value={newItemName}
               onChange={(e) => setNewItemName(e.target.value)}
               placeholder="Add item (e.g. Choco Lava Cake or Roti Sabzi)"
-              className="flex-1 min-w-[180px] px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-900"
+              className="flex-1 min-w-[160px] px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-900"
             />
             <input
+              id="custom-new-item-price"
+              name="newItemPrice"
               type="number"
               min={10}
               value={newItemPrice}
@@ -421,15 +574,22 @@ export function ScenarioBuilderTab({
               placeholder="₹ Price"
               className="w-20 px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white font-mono text-slate-900"
             />
-            <label className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white border border-slate-200 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={newItemIsImpulse}
-                onChange={(e) => setNewItemIsImpulse(e.target.checked)}
-                className="accent-indigo-600"
-              />
-              <span className="text-[11px] text-slate-700">Impulse / Junk tag</span>
-            </label>
+            <select
+              id="custom-new-item-tag"
+              name="newItemTag"
+              aria-label="New Item Category"
+              value={newItemTag}
+              onChange={(e) =>
+                setNewItemTag(
+                  e.target.value as 'heavy-meal' | 'homestyle-meal' | 'indulgence-dessert'
+                )
+              }
+              className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-[11px] text-slate-800 focus:outline-none focus:border-indigo-500"
+            >
+              <option value="heavy-meal">Regular Meal (heavy-meal)</option>
+              <option value="homestyle-meal">Healthy / Homestyle (homestyle-meal)</option>
+              <option value="indulgence-dessert">Impulse / Junk Add-on (indulgence-dessert)</option>
+            </select>
             <button
               type="button"
               onClick={handleAddItem}
@@ -449,7 +609,7 @@ export function ScenarioBuilderTab({
             Fitbit Wearable Biometrics
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-            <label className="space-y-1 block">
+            <label htmlFor="custom-sleep-slider" className="space-y-1 block">
               <div className="flex justify-between">
                 <span className="text-slate-600">Sleep Last Night</span>
                 <span className="font-mono font-bold text-slate-900">
@@ -457,22 +617,26 @@ export function ScenarioBuilderTab({
                 </span>
               </div>
               <input
+                id="custom-sleep-slider"
+                name="sleepHours"
                 type="range"
                 min={3}
                 max={9}
-                step={0.5}
+                step={0.1}
                 value={sleepHours}
                 onChange={(e) => setSleepHours(Number(e.target.value))}
                 className="w-full accent-indigo-600 cursor-pointer"
               />
             </label>
 
-            <label className="space-y-1 block">
+            <label htmlFor="custom-stress-slider" className="space-y-1 block">
               <div className="flex justify-between">
                 <span className="text-slate-600">HRV Stress Score</span>
                 <span className="font-mono font-bold text-slate-900">{hrvStressScore} / 100</span>
               </div>
               <input
+                id="custom-stress-slider"
+                name="hrvStressScore"
                 type="range"
                 min={15}
                 max={98}
@@ -483,7 +647,7 @@ export function ScenarioBuilderTab({
               />
             </label>
 
-            <label className="space-y-1 block">
+            <label htmlFor="custom-steps-slider" className="space-y-1 block">
               <div className="flex justify-between">
                 <span className="text-slate-600">Steps Today</span>
                 <span className="font-mono font-bold text-slate-900">
@@ -491,6 +655,8 @@ export function ScenarioBuilderTab({
                 </span>
               </div>
               <input
+                id="custom-steps-slider"
+                name="stepsToday"
                 type="range"
                 min={300}
                 max={12000}
@@ -510,32 +676,48 @@ export function ScenarioBuilderTab({
             48-Hour Cross-App Receipt Memory (Layer 2 Perjury Input)
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-            <label className="p-2.5 rounded-xl bg-white border border-slate-200 flex items-start gap-2 cursor-pointer">
+            <label
+              htmlFor="custom-zepto-receipt"
+              className="p-2.5 rounded-xl bg-white border border-slate-200 flex items-start gap-2 cursor-pointer"
+            >
               <input
+                id="custom-zepto-receipt"
+                name="includeZeptoGroceries"
                 type="checkbox"
                 checked={includeZeptoGroceries}
                 onChange={(e) => setIncludeZeptoGroceries(e.target.checked)}
                 className="mt-0.5 accent-indigo-600"
               />
               <div>
-                <div className="font-semibold text-slate-800">48h Zepto Grocery Delivery</div>
+                <div className="font-semibold text-slate-800">
+                  48h {effectiveZeptoReceipt.sourceApp} Grocery Delivery
+                </div>
                 <div className="text-[11px] text-slate-500">
-                  Eggs, Bread &amp; Milk in fridge (catches &ldquo;empty fridge&rdquo; lies)
+                  {effectiveZeptoReceipt.items.join(', ')} ({effectiveZeptoReceipt.timeAgoLabel}) —
+                  catches &ldquo;empty fridge&rdquo; lies
                 </div>
               </div>
             </label>
 
-            <label className="p-2.5 rounded-xl bg-white border border-slate-200 flex items-start gap-2 cursor-pointer">
+            <label
+              htmlFor="custom-meal-receipt"
+              className="p-2.5 rounded-xl bg-white border border-slate-200 flex items-start gap-2 cursor-pointer"
+            >
               <input
+                id="custom-meal-receipt"
+                name="includeEarlierMeal"
                 type="checkbox"
                 checked={includeEarlierMeal}
                 onChange={(e) => setIncludeEarlierMeal(e.target.checked)}
                 className="mt-0.5 accent-indigo-600"
               />
               <div>
-                <div className="font-semibold text-slate-800">Earlier Zomato Meal Today</div>
+                <div className="font-semibold text-slate-800">
+                  Earlier {effectiveMealReceipt.sourceApp} Meal Today
+                </div>
                 <div className="text-[11px] text-slate-500">
-                  Paneer Rice Bowl 4h ago (catches &ldquo;haven&apos;t eaten all day&rdquo;)
+                  {effectiveMealReceipt.items.join(', ')} ({effectiveMealReceipt.timeAgoLabel}) —
+                  catches &ldquo;haven&apos;t eaten all day&rdquo;
                 </div>
               </div>
             </label>

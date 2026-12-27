@@ -140,7 +140,7 @@ public class PresetCatalog {
                 70,
                 785,
                 60,
-                "200-step walk + ₹60 local filter coffee & roasted makhana",
+                "Complete Fitbit daily step goal + ₹60 local filter coffee & roasted makhana",
                 false,
                 List.of(
                         new CartItem("Cheesy 7 Medium Pizza", 1, 515, "comfort-carb"),

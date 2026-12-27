@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   CheckCircle2,
   Footprints,
+  Gavel,
   HeartPulse,
   Moon,
   Receipt,
@@ -11,10 +12,17 @@ import type { ScenarioPreset } from '../../types';
 
 interface FitbitMiniAppProps {
   preset: ScenarioPreset;
+  hasActiveTrial?: boolean;
+  onReturnToTrial?: () => void;
   onBackToCart: () => void;
 }
 
-export function FitbitMiniApp({ preset, onBackToCart }: FitbitMiniAppProps) {
+export function FitbitMiniApp({
+  preset,
+  hasActiveTrial,
+  onReturnToTrial,
+  onBackToCart,
+}: FitbitMiniAppProps) {
   const { fitbit, crossAppEvidence } = preset;
   const lowSleep = fitbit.sleepHours < 6;
   const highStress = fitbit.hrvStressScore >= 70;
@@ -154,14 +162,27 @@ export function FitbitMiniApp({ preset, onBackToCart }: FitbitMiniAppProps) {
         </div>
       </div>
 
-      <button
-        type="button"
-        onClick={onBackToCart}
-        className="w-full py-2.5 px-3 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-semibold text-xs flex items-center justify-center gap-1.5 shadow-2xs transition cursor-pointer"
-      >
-        <ArrowLeft className="w-3.5 h-3.5" />
-        Back to Active {preset.appName} Cart
-      </button>
+      <div className="space-y-2">
+        {hasActiveTrial && onReturnToTrial && (
+          <button
+            type="button"
+            onClick={onReturnToTrial}
+            className="w-full py-2.5 px-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs flex items-center justify-center gap-1.5 shadow-sm transition cursor-pointer"
+          >
+            <Gavel className="w-3.5 h-3.5" />
+            Return to Active Courtroom Trial
+          </button>
+        )}
+
+        <button
+          type="button"
+          onClick={onBackToCart}
+          className="w-full py-2.5 px-3 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-semibold text-xs flex items-center justify-center gap-1.5 shadow-2xs transition cursor-pointer"
+        >
+          <ArrowLeft className="w-3.5 h-3.5" />
+          Back to Active {preset.appName} Cart
+        </button>
+      </div>
     </div>
   );
 }

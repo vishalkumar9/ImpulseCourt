@@ -8,6 +8,7 @@ import {
   Ticket,
 } from 'lucide-react';
 import {
+  completePayment,
   completeWalkout,
   defendWithText,
   defendWithVoice,
@@ -28,6 +29,7 @@ import { PhoneFrame } from './components/phone/PhoneFrame';
 import type {
   CourtCaseRecord,
   DefenseResponse,
+  FitbitSnapshot,
   GuardrailSummary,
   HealthResponse,
   InterceptResponse,
@@ -62,7 +64,11 @@ export default function App() {
   const [guardrail, setGuardrail] = useState<GuardrailSummary | null>(null);
   const [recentCases, setRecentCases] = useState<CourtCaseRecord[]>([]);
   const [activeIntercept, setActiveIntercept] = useState<InterceptResponse | null>(null);
+  const [isOverlayOpen, setIsOverlayOpen] = useState(false);
   const [activeDefense, setActiveDefense] = useState<DefenseResponse | null>(null);
+  const [openingPersona, setOpeningPersona] = useState<PersonaId>('didi');
+  const [defensePersona, setDefensePersona] = useState<PersonaId | null>(null);
+  const [liveFitbitOverride, setLiveFitbitOverride] = useState<FitbitSnapshot | null>(null);
   const [paidOrderAmount, setPaidOrderAmount] = useState<number | null>(null);
 
   const [loadingBoot, setLoadingBoot] = useState(true);
@@ -123,7 +129,10 @@ export default function App() {
   const resetTrialSession = () => {
     stopJudgeAudio();
     setActiveIntercept(null);
+    setIsOverlayOpen(false);
     setActiveDefense(null);
+    setDefensePersona(null);
+    setLiveFitbitOverride(null);
     setPaidOrderAmount(null);
     setErrorBanner(null);
   };
@@ -162,8 +171,11 @@ export default function App() {
     setIsIntercepting(true);
     setErrorBanner(null);
     setActiveDefense(null);
+    setDefensePersona(null);
+    setLiveFitbitOverride(null);
     setPaidOrderAmount(null);
 
+    const requestPersona = persona;
     try {
       const response = await interceptCheckout(
         isCustomActive
@@ -179,15 +191,17 @@ export default function App() {
               customItems: activePreset.items,
               customEvidence: activePreset.crossAppEvidence,
               languageCode,
-              persona,
+              persona: requestPersona,
             }
           : {
               presetId: activePreset.id,
               languageCode,
-              persona,
+              persona: requestPersona,
             }
       );
+      setOpeningPersona(requestPersona);
       setActiveIntercept(response);
+      setIsOverlayOpen(true);
       setGuardrail(response.guardrailState);
       void refreshDocketAndGuardrail();
       return response;
@@ -208,14 +222,16 @@ export default function App() {
 
     setIsDefending(true);
     setErrorBanner(null);
+    const requestPersona = persona;
     try {
       const result = await defendWithText({
         caseId: current.caseId,
         defenseText: text,
-        persona,
+        persona: requestPersona,
         languageCode,
         useCheatPass,
       });
+      setDefensePersona(requestPersona);
       setActiveDefense(result);
       setGuardrail(result.guardrailState);
       void refreshDocketAndGuardrail();
@@ -235,14 +251,16 @@ export default function App() {
 
     setIsDefending(true);
     setErrorBanner(null);
+    const requestPersona = persona;
     try {
       const result = await defendWithVoice({
         caseId: current.caseId,
         audioBlob,
         filename,
         languageCode,
-        persona,
+        persona: requestPersona,
       });
+      setDefensePersona(requestPersona);
       setActiveDefense(result);
       setGuardrail(result.guardrailState);
       void refreshDocketAndGuardrail();
@@ -253,25 +271,51 @@ export default function App() {
     }
   };
 
-  const handleCompletePayment = (amountInr: number) => {
+  const handleCompletePayment = async (amountInr: number) => {
     stopJudgeAudio();
-    setActiveIntercept(null);
+    setIsOverlayOpen(false);
     setPaidOrderAmount(amountInr);
+    if (activeIntercept) {
+      try {
+        const paidRes = await completePayment(activeIntercept.caseId, amountInr);
+        setGuardrail(paidRes.guardrailState);
+        void refreshDocketAndGuardrail();
+      } catch {
+        // Non-fatal: keep local confirmation visible even if network blips
+      }
+    }
   };
 
   const handleCompleteWalkout = async (caseId: string, stepsCompleted: number) => {
+    const requestPersona = persona;
     try {
       const res = await completeWalkout(caseId, stepsCompleted, {
-        persona,
+        persona: requestPersona,
         languageCode,
       });
       if (res.walkCompleted && res.checkoutUnlocked) {
         setGuardrail(res.guardrailState);
+        setDefensePersona(requestPersona);
+        setActiveIntercept((prev) => {
+          if (!prev || prev.caseId !== caseId) return prev;
+          const updatedFitbit: FitbitSnapshot = {
+            ...prev.fitbit,
+            hrvStressScore: res.droppedStressScore,
+            stepsToday: res.totalStepsAfterWalk,
+            burnoutBanner: `Fitbit daily goal completed (${res.totalStepsAfterWalk.toLocaleString()} / ${res.dailyStepGoal.toLocaleString()} steps)`,
+          };
+          setLiveFitbitOverride(updatedFitbit);
+          return {
+            ...prev,
+            fitbit: updatedFitbit,
+          };
+        });
         setActiveDefense((prev) =>
           prev && prev.caseId === caseId
             ? {
                 ...prev,
                 status: 'CHECKOUT_UNLOCKED',
+                verdictCode: 'CHECKOUT_UNLOCKED',
                 checkoutUnlocked: true,
                 unlockSeconds: res.unlockSeconds,
                 finalImpulsePercent: res.updatedImpulsePercent,
@@ -292,6 +336,7 @@ export default function App() {
         prev && prev.caseId === caseId
           ? {
               ...prev,
+              verdictCode: 'CHECKOUT_UNLOCKED',
               checkoutUnlocked: true,
               unlockSeconds: 90,
               finalImpulsePercent: 21,
@@ -354,7 +399,7 @@ export default function App() {
                 </span>
               </div>
               <p className="text-xs text-slate-500 truncate">
-                22-Second AI Checkout Courtroom • Swiggy • Zomato • Zepto × Fitbit
+                100-Second AI Checkout Courtroom • Swiggy • Zomato • Zepto × Fitbit
               </p>
             </div>
           </div>
@@ -393,6 +438,8 @@ export default function App() {
             </div>
 
             <select
+              id="prosecutor-persona-select"
+              name="persona"
               aria-label="Prosecutor Persona"
               value={persona}
               onChange={(e) => setPersona(e.target.value as PersonaId)}
@@ -404,12 +451,15 @@ export default function App() {
             </select>
 
             <select
+              id="audio-language-select"
+              name="languageCode"
               aria-label="Audio Language"
               value={languageCode}
               onChange={(e) => setLanguageCode(e.target.value)}
               className="text-xs rounded-xl px-2.5 py-2 bg-slate-50 border border-slate-200 text-slate-800 focus:outline-none focus:border-indigo-500"
             >
               <option value="hi-IN">Hinglish (hi-IN)</option>
+              <option value="en-IN">Indian English (en-IN)</option>
               <option value="mai-IN">Maithili (mai-IN)</option>
               <option value="mr-IN">Marathi (mr-IN)</option>
             </select>
@@ -515,20 +565,23 @@ export default function App() {
             <div className="lg:col-span-5 flex flex-col items-center">
               <PhoneFrame
                 clockLabel={activePreset.checkoutTimeLabel}
-                fitbit={activePreset.fitbit}
+                fitbit={liveFitbitOverride ?? activePreset.fitbit}
                 activeTab={phoneTab}
                 onSelectTab={handlePhoneTabChange}
                 overlay={
-                  activeIntercept ? (
+                  activeIntercept && isOverlayOpen && phoneTab !== 'Fitbit' ? (
                     <CourtroomOverlay
                       intercept={activeIntercept}
                       defense={activeDefense}
                       guardrail={guardrail}
                       persona={persona}
+                      openingPersona={openingPersona}
+                      defensePersona={defensePersona}
                       languageCode={languageCode}
                       isSubmitting={isDefending}
-                      onClose={() => setActiveIntercept(null)}
-                      onCompletePayment={handleCompletePayment}
+                      onClose={() => setIsOverlayOpen(false)}
+                      onRestartTrial={() => void handleTriggerIntercept()}
+                      onCompletePayment={(amt) => void handleCompletePayment(amt)}
                       onCompleteWalkout={handleCompleteWalkout}
                       onSubmitTextDefense={handleSubmitTextDefense}
                       onSubmitVoiceDefense={handleSubmitVoiceDefense}
@@ -538,7 +591,13 @@ export default function App() {
               >
                 {phoneTab === 'Fitbit' ? (
                   <FitbitMiniApp
-                    preset={activePreset}
+                    preset={
+                      liveFitbitOverride
+                        ? { ...activePreset, fitbit: liveFitbitOverride }
+                        : activePreset
+                    }
+                    hasActiveTrial={Boolean(activeIntercept && isOverlayOpen)}
+                    onReturnToTrial={() => setPhoneTab(toPhoneTab(activePreset.appName))}
                     onBackToCart={() => setPhoneTab(toPhoneTab(activePreset.appName))}
                   />
                 ) : (
@@ -549,7 +608,7 @@ export default function App() {
                     paidOrderAmount={paidOrderAmount}
                     isIntercepting={isIntercepting}
                     onProceedToPay={() => void handleTriggerIntercept()}
-                    onCompletePayment={handleCompletePayment}
+                    onCompletePayment={(amt) => void handleCompletePayment(amt)}
                     onResetOrder={resetTrialSession}
                   />
                 )}
