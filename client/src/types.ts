@@ -185,12 +185,18 @@ export interface DefenseResponse {
   verdictSubType:
     | 'PERJURY_CAUGHT'
     | 'COUPON_FOMO_LOCK'
+    | 'STRESS_CAP_EXCEEDED'
+    | 'CRAVING_LOCK_ACTIVE'
+    | 'TRIM_EXCEEDS_CAP'
+    | 'HIGH_IMPULSE_LOCK'
     | 'PASS_DENIED'
     | 'WALKOUT_RESET'
     | 'WALKOUT_COMPLETED'
     | 'PLEA_DEAL_TRIMMED'
     | 'GENUINE_MEAL_UNLOCKED'
-    | 'CHEAT_PASS_REDEEMED';
+    | 'CHEAT_PASS_REDEEMED'
+    | 'FAST_TRACK_PAID'
+    | string;
   verdictTitle: string;
   verdictSummary: string;
   checkoutUnlocked: boolean;
@@ -263,4 +269,80 @@ export interface HealthResponse {
   virtualThreadsActive: boolean;
   sarvamMode: 'LIVE' | 'OFFLINE_FALLBACK';
   sarvamProductsCount: number;
+}
+
+export interface CompletePaymentResponse {
+  caseId: string;
+  status: string;
+  verdictSubType: string;
+  paidAmountInr: number;
+  guardrailState: GuardrailSummary;
+  paidAt: string;
+}
+
+export interface SupportedLanguage {
+  code: string;
+  name: string;
+  nativeLabel: string;
+  recommendedMode: string;
+}
+
+export interface TranslationResult {
+  sourceText: string;
+  translatedText: string;
+  sourceLanguageCode: string;
+  targetLanguageCode: string;
+  mode: string;
+  latencyMs: number;
+  executionMode: ExecutionMode;
+  model: string;
+  endpoint: string;
+  cacheKey: string | null;
+}
+
+export interface LocalizedVerdictResponse {
+  caseId: string | null;
+  sourceLanguageCode: string;
+  targetLanguageCode: string;
+  targetLanguageName: string;
+  mode: string;
+  originalVerdictTitle: string;
+  localizedVerdictTitle: string;
+  originalJudgeVerdict: string;
+  localizedJudgeVerdict: string;
+  originalSavingsSummary: string;
+  localizedSavingsSummary: string;
+  verdictTitleTranslation: TranslationResult;
+  judgeVerdictTranslation: TranslationResult;
+  savingsSummaryTranslation: TranslationResult;
+  guardrailState: GuardrailSummary;
+  totalLatencyMs: number;
+  localizedAt: string;
+}
+
+export interface VisionParseResult {
+  jobId: string;
+  status: string;
+  extractedText: string;
+  pagesProcessed: number;
+  pollAttempts: number;
+  latencyMs: number;
+  executionMode: ExecutionMode;
+  model: string;
+  endpoint: string;
+}
+
+export interface VisionCartParseResponse {
+  detectedAppName: string;
+  merchantName: string;
+  checkoutTimeLabel: string;
+  itemSubtotalInr: number;
+  feesAndSurgeInr: number;
+  totalInr: number;
+  lazinessTaxPercent: number;
+  items: CartItem[];
+  scenario: ScenarioPreset;
+  vision: VisionParseResult;
+  autoInterceptResult: InterceptResponse | null;
+  parsedAt: string;
 }

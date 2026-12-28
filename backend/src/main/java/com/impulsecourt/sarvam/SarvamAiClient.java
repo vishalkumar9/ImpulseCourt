@@ -144,7 +144,6 @@ public class SarvamAiClient {
             String languageCode,
             String clientIp
     ) {
-        rateLimiter.checkAndConsume(clientIp);
         String model = properties.models().saaras();
         String effectiveFilename = (filename == null || filename.isBlank()) ? "defense.webm" : filename;
         long startNanos = System.nanoTime();
@@ -156,6 +155,8 @@ public class SarvamAiClient {
                     "Offline dev fallback (SARVAM_API_KEY not configured)");
             return fallback;
         }
+
+        rateLimiter.checkAndConsume(clientIp);
 
         try {
             String requestedLang = (languageCode == null || languageCode.isBlank()) ? "unknown" : languageCode;
@@ -228,7 +229,6 @@ public class SarvamAiClient {
      * 2. Sarvam Prism — System-1 calibrated probability scoring ({@code choice}, {@code score}, {@code noul}).
      */
     public PrismResult evaluateImpulseState(String caseId, String stateContext, String clientIp) {
-        rateLimiter.checkAndConsume(clientIp);
         String model = properties.models().prism();
         long startNanos = System.nanoTime();
 
@@ -239,6 +239,8 @@ public class SarvamAiClient {
                     "Offline dev fallback (category=" + fallback.impulseCategory() + ")");
             return fallback;
         }
+
+        rateLimiter.checkAndConsume(clientIp);
 
         try {
             Map<String, Object> impulseCategoryQuestion = new LinkedHashMap<>();
@@ -355,7 +357,6 @@ public class SarvamAiClient {
             String fallbackDialogue,
             String clientIp
     ) {
-        rateLimiter.checkAndConsume(clientIp);
         String model = properties.models().chat();
         long startNanos = System.nanoTime();
 
@@ -372,6 +373,8 @@ public class SarvamAiClient {
                     "fallback-" + UUID.randomUUID().toString().substring(0, 8)
             );
         }
+
+        rateLimiter.checkAndConsume(clientIp);
 
         try {
             List<Map<String, String>> messages = normalizeChatMessages(systemPrompt, priorTurns, userPrompt);
@@ -551,7 +554,6 @@ public class SarvamAiClient {
             }
         }
 
-        rateLimiter.checkAndConsume(clientIp);
         long startNanos = System.nanoTime();
 
         if (!properties.isLiveEnabled()) {
@@ -575,6 +577,8 @@ public class SarvamAiClient {
                     ExecutionMode.FALLBACK, true, "Offline dev fallback chime WAV (speaker=" + primarySpeaker + ")");
             return fallback;
         }
+
+        rateLimiter.checkAndConsume(clientIp);
 
         String bulbulLanguageCode = resolveBulbulLanguageCode(effectiveLang);
         String ttsText = normalizeTextForTts(truncate(text, 2400), effectiveLang);
@@ -726,7 +730,6 @@ public class SarvamAiClient {
             String hintText,
             String clientIp
     ) {
-        rateLimiter.checkAndConsume(clientIp);
         String model = properties.effectiveVisionModel();
         SarvamProperties.Vision visionCfg = properties.effectiveVision();
         String effectiveFilename = (filename == null || filename.isBlank()) ? "cart-screenshot.png" : filename;
@@ -745,6 +748,8 @@ public class SarvamAiClient {
                     ExecutionMode.FALLBACK, true, "Offline dev fallback OCR (file=" + effectiveFilename + ")");
             return fallback;
         }
+
+        rateLimiter.checkAndConsume(clientIp);
 
         try {
             MultiValueMap<String, Object> multipartBody = new LinkedMultiValueMap<>();
@@ -899,7 +904,6 @@ public class SarvamAiClient {
             }
         }
 
-        rateLimiter.checkAndConsume(clientIp);
         long startNanos = System.nanoTime();
 
         if (!properties.isLiveEnabled()) {
@@ -914,6 +918,8 @@ public class SarvamAiClient {
                     ExecutionMode.FALLBACK, true, "Offline dev fallback (" + effectiveSource + "->" + effectiveTarget + ")");
             return fallback;
         }
+
+        rateLimiter.checkAndConsume(clientIp);
 
         try {
             List<String> chunks = splitForMayuraLimit(trimmedInput, MAYURA_MAX_CHUNK_CHARS);
@@ -1373,32 +1379,64 @@ public class SarvamAiClient {
                     .replace("45-Minute Craving Lock", "45 मिनट का क्रेविंग लॉक")
                     .replace("Checkout Unlocked", "चेकआउट अनलॉक")
                     .replace("Plea Deal Accepted", "प्ली डील मंजूर")
+                    .replace("Checkout decision recorded", "चेकआउट निर्णय दर्ज")
+                    .replace("You saved", "आपने बचाए")
+                    .replace("on this checkout trial", "इस चेकआउट ट्रायल में")
                     .replace("Total Saved Jar", "कुल बचत")
+                    .replace("impulse(s) beaten", "इम्पल्स पर जीत")
+                    .replace("impulses beaten", "इम्पल्स पर जीत")
+                    .replace("across", "में कुल")
                     .replace("Weekly Cheat Passes remaining", "साप्ताहिक चीट पास शेष");
             case "ta-IN" -> text
                     .replace("PERJURY CAUGHT", "பொய் பிடிபட்டது")
                     .replace("45-Minute Craving Lock", "45 நிமிட ஆசை பூட்டு")
                     .replace("Checkout Unlocked", "செக்அவுட் திறக்கப்பட்டது")
                     .replace("Plea Deal Accepted", "சமரசம் ஏற்கப்பட்டது")
+                    .replace("Checkout decision recorded", "செக்அவுட் முடிவு பதிவு செய்யப்பட்டது")
+                    .replace("You saved", "நீங்கள் சேமித்தது")
+                    .replace("on this checkout trial", "இந்த செக்அவுட் விசாரணையில்")
                     .replace("Total Saved Jar", "மொத்த சேமிப்பு")
+                    .replace("impulse(s) beaten", "தூண்டுதல்கள் வெல்லப்பட்டன")
+                    .replace("impulses beaten", "தூண்டுதல்கள் வெல்லப்பட்டன")
+                    .replace("across", "முழுவதும்")
                     .replace("Weekly Cheat Passes remaining", "வாராந்திர சீட் பாஸ் மீதம்");
             case "mr-IN" -> text
                     .replace("PERJURY CAUGHT", "खोटं पकडलं गेलं")
                     .replace("45-Minute Craving Lock", "45 मिनिटांचा क्रेविंग लॉक")
                     .replace("Checkout Unlocked", "चेकआउट अनलॉक")
                     .replace("Plea Deal Accepted", "प्ली डील मंजूर")
+                    .replace("Checkout decision recorded", "चेकआउट निर्णय नोंदवला गेला")
+                    .replace("You saved", "तुम्ही वाचवले")
+                    .replace("on this checkout trial", "या चेकआउट चाचणीत")
                     .replace("Total Saved Jar", "एकूण बचत")
+                    .replace("impulse(s) beaten", "आवेग टाळले")
+                    .replace("impulses beaten", "आवेग टाळले")
+                    .replace("across", "एकूण")
                     .replace("Weekly Cheat Passes remaining", "साप्ताहिक चीट पास शिल्लक");
             case "kn-IN" -> text
                     .replace("PERJURY CAUGHT", "ಸುಳ್ಳು ಪತ್ತೆಯಾಗಿದೆ")
                     .replace("45-Minute Craving Lock", "45 ನಿಮಿಷಗಳ ಲಾಕ್")
                     .replace("Checkout Unlocked", "ಚೆಕ್‌ಔಟ್ ಅನ್‌ಲಾಕ್")
-                    .replace("Total Saved Jar", "ಒಟ್ಟು ಉಳಿತಾಯ");
+                    .replace("Plea Deal Accepted", "ಒಪ್ಪಂದ ಸ್ವೀಕರಿಸಲಾಗಿದೆ")
+                    .replace("You saved", "ನೀವು ಉಳಿಸಿದಿರಿ")
+                    .replace("on this checkout trial", "ಈ ಚೆಕ್‌ಔಟ್ ವಿಚಾರಣೆಯಲ್ಲಿ")
+                    .replace("Total Saved Jar", "ಒಟ್ಟು ಉಳಿತಾಯ")
+                    .replace("impulse(s) beaten", "ಆವೇಗಗಳನ್ನು ಜಯಿಸಲಾಗಿದೆ")
+                    .replace("impulses beaten", "ಆವೇಗಗಳನ್ನು ಜಯಿಸಲಾಗಿದೆ")
+                    .replace("across", "ಒಟ್ಟಾರೆ")
+                    .replace("Weekly Cheat Passes remaining", "ವಾರದ ಚೀಟ್ ಪಾಸ್ ಬಾಕಿ");
             case "bn-IN" -> text
                     .replace("PERJURY CAUGHT", "মিথ্যা ধরা পড়েছে")
                     .replace("45-Minute Craving Lock", "৪৫ মিনিটের লক")
                     .replace("Checkout Unlocked", "চেকআউট আনলক")
-                    .replace("Total Saved Jar", "মোট সঞ্চয়");
+                    .replace("Plea Deal Accepted", "আপস মঞ্জুর হয়েছে")
+                    .replace("You saved", "আপনি সাশ্রয় করেছেন")
+                    .replace("on this checkout trial", "এই চেকআউট ট্রায়ালে")
+                    .replace("Total Saved Jar", "মোট সঞ্চয়")
+                    .replace("impulse(s) beaten", "আবেগ জয় করা হয়েছে")
+                    .replace("impulses beaten", "আবেগ জয় করা হয়েছে")
+                    .replace("across", "মোট")
+                    .replace("Weekly Cheat Passes remaining", "সাপ্তাহিক চিট পাস বাকি");
             default -> text;
         };
     }
@@ -1415,7 +1453,12 @@ public class SarvamAiClient {
                 || normalized.contains("zomato-genuine-thali")
                 || normalized.contains("homestyle thali")
                 || isCustomCleanLowCravingContext(normalized);
-        boolean isSocial = normalized.contains("verdict_hint=cheat_pass") || normalized.contains("party") || normalized.contains("friends") || normalized.contains("hrv_stress=34");
+        boolean isSocial = normalized.contains("verdict_hint=cheat_pass")
+                || normalized.contains("preset=swiggy-legit-party-pass")
+                || normalized.contains("watch-party")
+                || normalized.contains("watch party")
+                || normalized.contains("friends")
+                || normalized.contains("hrv_stress=34");
         boolean isStress = (normalized.contains("stress") && (normalized.contains("82") || normalized.contains("88") || normalized.contains("office")))
                 || extractNumericValue(normalized, "hrv_stress=") >= 70;
         boolean isMidnight = normalized.contains("12:42 am") || normalized.contains("11:55 pm") || normalized.contains("midnight") || normalized.contains("choco lava");

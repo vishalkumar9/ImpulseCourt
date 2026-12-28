@@ -43,10 +43,10 @@ const SLIDES: IntroSlide[] = [
     ],
   },
   {
-    stepBadge: 'Step 2 of 3 • 22-Second Voice Trial',
+    stepBadge: 'Step 2 of 3 • 100-Second Voice Trial',
     title: 'Argue Your Case Out Loud in Hinglish with Sarvam AI',
     subtitle:
-      'Sarvam Prism scores emotional craving in milliseconds while an expressive AI Prosecutor challenges you in 22 seconds.',
+      'Sarvam Prism scores emotional craving in milliseconds while an expressive AI Prosecutor challenges you in 100 seconds.',
     highlights: [
       'Sarvam Prism Craving Meter: <30% Low Craving unlocks instant payment right away',
       'Saaras v4 transcribes spoken Hinglish codemix excuses from your mic',
@@ -60,8 +60,8 @@ const SLIDES: IntroSlide[] = [
       'Words alone cannot fool the court. Every claim is verified against 4 hard Java rules persisted in H2 DB.',
     highlights: [
       'Catches Perjury when cart desserts or recent Zepto groceries contradict your excuse',
-      'Offers smart exits: Plea Deal Junk Trim, 200-Step Walk-Out Reset, or ≤₹240 Clean Meal Unlock',
-      'Includes 1/Week Golden Cheat & Party Pass + full Custom Test Data Builder',
+      'Offers smart exits: Plea Deal Junk Trim, Fitbit Daily Step Goal Reset, or ≤₹240 Clean Meal Unlock',
+      'Includes 1/Week Golden Cheat & Party Pass + Sarvam Vision OCR & Mayura v1 Localization',
     ],
   },
 ];
@@ -94,11 +94,11 @@ export function IntroScreen({
                 ImpulseCourt
               </span>
               <span className="text-[11px] px-2.5 py-0.5 rounded-full bg-indigo-50 border border-indigo-200 text-indigo-700 font-semibold">
-                Java 21 + 4 Sarvam APIs • {sarvamMode}
+                Java 21 + 6 Sarvam APIs • {sarvamMode}
               </span>
             </div>
             <p className="text-xs text-slate-500 hidden sm:block">
-              22-Second Voice AI Checkout Courtroom
+              100-Second Voice AI Checkout Courtroom
             </p>
           </div>
         </div>
@@ -174,7 +174,7 @@ export function IntroScreen({
                         <div className="font-bold text-sm text-slate-900 mt-1">
                           Midnight Biryani + Choco Lava Cake
                         </div>
-                        <div className="text-xs text-slate-500">Includes ₹137 late-night surge &amp; fees</div>
+                        <div className="text-xs text-slate-500">Includes ₹61 late-night surge &amp; fees</div>
                       </div>
                       <span className="font-mono font-extrabold text-base text-slate-900">₹615</span>
                     </div>
@@ -186,9 +186,9 @@ export function IntroScreen({
                           Fitbit Biometrics
                         </div>
                         <div className="font-mono text-sm font-bold text-slate-900">
-                          4.3h Sleep • 88 Stress
+                          4.9h Sleep • 88 Stress
                         </div>
-                        <div className="text-[11px] text-slate-500">High ghrelin &amp; fatigue spike</div>
+                        <div className="text-[11px] text-slate-500">Severe sleep debt &amp; cortisol spike</div>
                       </div>
 
                       <div className="bg-white p-3.5 rounded-2xl border border-indigo-200 space-y-1">
@@ -205,33 +205,33 @@ export function IntroScreen({
 
                     <div className="bg-indigo-600 text-white p-3 rounded-xl flex items-center justify-between text-xs font-semibold">
                       <span>Tap &ldquo;Proceed to Pay&rdquo; → Courtroom Intercepts</span>
-                      <span className="font-mono bg-white/20 px-2 py-0.5 rounded">22s Window</span>
+                      <span className="font-mono bg-white/20 px-2 py-0.5 rounded">100s Window</span>
                     </div>
                   </div>
                 )}
 
                 {slideIdx === 1 && (
                   <div className="space-y-3.5 animate-float-gentle">
-                    {/* High vs Low Craving Meter Demo */}
-                    <div className="bg-white p-3.5 rounded-2xl border border-slate-200 space-y-2.5 shadow-xs">
+                    {/* Consistent 93% High-Risk Biryani Craving Meter Preview */}
+                    <div className="bg-white p-3.5 rounded-2xl border border-rose-200 space-y-2.5 shadow-xs">
                       <div className="flex items-center justify-between text-xs">
                         <span className="font-bold text-slate-700 flex items-center gap-1.5">
                           <Gavel className="w-3.5 h-3.5 text-indigo-600" />
                           Sarvam Prism Craving Meter
                         </span>
-                        <span className="font-mono font-bold text-emerald-600">
-                          18% LOW CRAVING (&lt;30%)
+                        <span className="font-mono font-bold text-rose-600">
+                          93% HIGH RISK
                         </span>
                       </div>
                       <div className="w-full h-2.5 rounded-full bg-slate-100 overflow-hidden">
-                        <div className="h-full bg-emerald-500 rounded-full" style={{ width: '18%' }} />
+                        <div className="h-full bg-rose-500 rounded-full" style={{ width: '93%' }} />
                       </div>
                       <div className="flex items-center justify-between pt-1">
                         <span className="text-[11px] text-slate-500">
-                          Under 30% unlocks direct payment button immediately!
+                          Checkout paused on ₹615 Biryani + Choco Lava — defend to unlock!
                         </span>
-                        <span className="text-[11px] font-bold px-2.5 py-1 rounded-lg bg-emerald-600 text-white">
-                          Pay ₹215 Now →
+                        <span className="text-[11px] font-bold px-2.5 py-1 rounded-lg bg-rose-600 text-white shrink-0">
+                          Trial Active
                         </span>
                       </div>
                     </div>
@@ -255,7 +255,7 @@ export function IntroScreen({
                         </div>
                       </div>
                       <p className="text-xs text-slate-700 font-medium leading-relaxed">
-                        &ldquo;Raat ke 12:42 pe ₹615 ki Biryani + Choco Lava? Kal hi Zepto se Eggs aur Bread aaye hain—22 seconds mein sach batao!&rdquo;
+                        &ldquo;Raat ke 12:42 pe ₹615 ki Biryani + Choco Lava? 18 ghante pehle Zepto se paneer aur eggs aaye hain—100 seconds mein sach batao!&rdquo;
                       </p>
                     </div>
 
@@ -295,7 +295,7 @@ export function IntroScreen({
                       <div className="bg-white p-3 rounded-2xl border border-sky-200 space-y-1">
                         <div className="font-bold text-sky-700 flex items-center gap-1.5">
                           <Footprints className="w-3.5 h-3.5" />
-                          200-Step Walk Reset
+                          Fitbit Daily Step Goal Reset
                         </div>
                         <p className="text-[11px] text-slate-600">
                           Interactive step slider drops HRV stress &amp; unlocks payment below 30%.

@@ -1,4 +1,5 @@
 import type {
+  CompletePaymentResponse,
   CourtCaseRecord,
   DefendTextRequest,
   DefenseResponse,
@@ -6,8 +7,11 @@ import type {
   HealthResponse,
   InterceptRequest,
   InterceptResponse,
+  LocalizedVerdictResponse,
   PersonaId,
   ScenarioPreset,
+  SupportedLanguage,
+  VisionCartParseResponse,
   WalkOutResponse,
 } from './types';
 
@@ -117,4 +121,67 @@ export async function completeWalkout(
     }),
   });
   return parseJsonOrThrow<WalkOutResponse>(res);
+}
+
+export async function completePayment(
+  caseId: string,
+  paidAmountInr: number
+): Promise<CompletePaymentResponse> {
+  const res = await fetch('/api/court/complete-payment', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ caseId, paidAmountInr }),
+  });
+  return parseJsonOrThrow<CompletePaymentResponse>(res);
+}
+
+export async function fetchSupportedLanguages(): Promise<SupportedLanguage[]> {
+  const res = await fetch('/api/sarvam/languages');
+  return parseJsonOrThrow<SupportedLanguage[]>(res);
+}
+
+export async function localizeVerdict(params: {
+  caseId?: string;
+  targetLanguageCode: string;
+  sourceLanguageCode?: string;
+  verdictTitle?: string;
+  judgeDialogue?: string;
+  savedAmountInr?: number;
+}): Promise<LocalizedVerdictResponse> {
+  const res = await fetch('/api/court/localize-verdict', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  return parseJsonOrThrow<LocalizedVerdictResponse>(res);
+}
+
+export async function parseCartScreenshot(
+  file: File,
+  options?: {
+    language?: string;
+    sleepHours?: number;
+    hrvStressScore?: number;
+    stepsToday?: number;
+  }
+): Promise<VisionCartParseResponse> {
+  const formData = new FormData();
+  formData.append('file', file);
+  formData.append('language', options?.language ?? 'en-IN');
+  formData.append('autoIntercept', 'false');
+  if (options?.sleepHours !== undefined) {
+    formData.append('sleepHours', String(options.sleepHours));
+  }
+  if (options?.hrvStressScore !== undefined) {
+    formData.append('hrvStressScore', String(options.hrvStressScore));
+  }
+  if (options?.stepsToday !== undefined) {
+    formData.append('stepsToday', String(options.stepsToday));
+  }
+
+  const res = await fetch('/api/vision/parse-cart', {
+    method: 'POST',
+    body: formData,
+  });
+  return parseJsonOrThrow<VisionCartParseResponse>(res);
 }

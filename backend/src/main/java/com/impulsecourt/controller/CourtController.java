@@ -6,6 +6,8 @@ import com.impulsecourt.service.CourtService.GuardrailSummary;
 import com.impulsecourt.service.CourtService.InterceptRequest;
 import com.impulsecourt.service.CourtService.InterceptResponse;
 import com.impulsecourt.service.CourtroomService;
+import com.impulsecourt.service.CourtroomService.CompletePaymentRequest;
+import com.impulsecourt.service.CourtroomService.CompletePaymentResponse;
 import com.impulsecourt.service.CourtroomService.DefendTextRequest;
 import com.impulsecourt.service.CourtroomService.DefenseResponse;
 import com.impulsecourt.service.CourtroomService.WalkOutRequest;
@@ -98,6 +100,11 @@ public class CourtController {
     ) {
         String clientIp = extractClientIp(servletRequest);
         return courtroomService.completeWalkout(request, clientIp);
+    }
+
+    @PostMapping("/complete-payment")
+    public CompletePaymentResponse completePayment(@RequestBody CompletePaymentRequest request) {
+        return courtroomService.completePayment(request);
     }
 
     @GetMapping("/guardrail")

@@ -8,6 +8,8 @@ import {
   Database,
   Gavel,
   History,
+  Languages,
+  Loader2,
   Mic,
   Play,
   ShieldAlert,
@@ -15,13 +17,16 @@ import {
   ShoppingBag,
   Sliders,
 } from 'lucide-react';
+import { fetchSupportedLanguages, localizeVerdict } from '../api';
 import type {
   CourtCaseRecord,
   DefenseResponse,
   GuardrailSummary,
   InterceptResponse,
+  LocalizedVerdictResponse,
   PerjuryLayerResult,
   ScenarioPreset,
+  SupportedLanguage,
 } from '../types';
 
 interface StepTimelinePanelProps {
@@ -81,6 +86,55 @@ export function StepTimelinePanel({
 
   const [selectedStep, setSelectedStep] = useState<number>(liveStep);
   const [showHistory, setShowHistory] = useState(false);
+  const [supportedLanguages, setSupportedLanguages] = useState<SupportedLanguage[]>([]);
+  const [targetLang, setTargetLang] = useState<string>('ta-IN');
+  const [localizedVerdict, setLocalizedVerdict] = useState<LocalizedVerdictResponse | null>(null);
+  const [isLocalizing, setIsLocalizing] = useState(false);
+  const [localizeError, setLocalizeError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    void fetchSupportedLanguages()
+      .then((langs) => {
+        if (active && langs.length > 0) {
+          setSupportedLanguages(langs);
+        }
+      })
+      .catch(() => {
+        // Non-fatal fallback
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Reset localization output when a new case or defense runs
+  useEffect(() => {
+    setLocalizedVerdict(null);
+    setLocalizeError(null);
+  }, [intercept?.caseId, defense?.resolvedAt, paidOrderAmount]);
+
+  const handleLocalizeVerdict = async (langCode: string) => {
+    setTargetLang(langCode);
+    setIsLocalizing(true);
+    setLocalizeError(null);
+    try {
+      const res = await localizeVerdict({
+        caseId: defense?.caseId ?? intercept?.caseId,
+        targetLanguageCode: langCode,
+        verdictTitle:
+          defense?.verdictTitle ??
+          (paidOrderAmount !== null ? `Order Paid (₹${paidOrderAmount})` : undefined),
+        judgeDialogue: defense?.judgeDialogue.content ?? intercept?.prosecutorDialogue.content,
+        savedAmountInr: defense?.savedAmountInr ?? 0,
+      });
+      setLocalizedVerdict(res);
+    } catch (err) {
+      setLocalizeError(err instanceof Error ? err.message : 'Mayura v1 translation failed');
+    } finally {
+      setIsLocalizing(false);
+    }
+  };
 
   // Auto-advance selected step when trial progresses
   useEffect(() => {
@@ -123,11 +177,11 @@ export function StepTimelinePanel({
     },
     {
       num: 3,
-      title: '22-Second Voice / Text Defense',
+      title: '100-Second Voice / Text Defense',
       subtitle: defense
         ? `${defense.defenseSource}: "${defense.defenseTranscript}"`
         : intercept
-        ? 'Speak via Mic, type Hinglish, or redeem Cheat Pass in Phone'
+        ? 'Speak via Mic, type Hinglish, tap a quick chip, or redeem Cheat Pass'
         : 'Awaiting checkout intercept',
       reached: Boolean(intercept),
       done: Boolean(defense) || paidOrderAmount !== null,
@@ -363,7 +417,7 @@ export function StepTimelinePanel({
                         <div className="space-y-2.5 pt-1">
                           {!intercept ? (
                             <p className="text-slate-500">
-                              Intercept a cart first, then defend your order in 22 seconds.
+                              Intercept a cart first, then defend your order in 100 seconds.
                             </p>
                           ) : !defense ? (
                             <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 space-y-1">
@@ -471,6 +525,94 @@ export function StepTimelinePanel({
                                 : 'Submit a defense in Step 3 to see the 4-Layer Perjury Fact-Check and final Judge ruling.'}
                             </p>
                           )}
+
+                          {/* Mayura v1 Vernacular Verdict & Saved Jar Localization Panel */}
+                          {(defense || paidOrderAmount !== null) && (
+                            <div className="p-3 rounded-xl bg-indigo-50/50 border border-indigo-200/80 space-y-2.5">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="font-bold text-indigo-900 flex items-center gap-1.5">
+                                  <Languages className="w-3.5 h-3.5 text-indigo-600" />
+                                  Mayura v1 — Translate Verdict &amp; Saved Jar
+                                </span>
+                                {localizedVerdict && (
+                                  <span className="font-mono text-[10px] px-2 py-0.5 rounded bg-white border border-indigo-200 text-indigo-700">
+                                    mayura:v1 • {localizedVerdict.verdictTitleTranslation.executionMode} (
+                                    {localizedVerdict.totalLatencyMs}ms)
+                                  </span>
+                                )}
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {(supportedLanguages.length > 0
+                                  ? supportedLanguages.slice(0, 6)
+                                  : [
+                                      { code: 'ta-IN', name: 'Tamil', nativeLabel: 'தமிழ்', recommendedMode: 'modern-colloquial' },
+                                      { code: 'mr-IN', name: 'Marathi', nativeLabel: 'मराठी', recommendedMode: 'modern-colloquial' },
+                                      { code: 'hi-IN', name: 'Hindi / Hinglish', nativeLabel: 'हिन्दी', recommendedMode: 'code-mixed' },
+                                      { code: 'kn-IN', name: 'Kannada', nativeLabel: 'ಕನ್ನಡ', recommendedMode: 'modern-colloquial' },
+                                      { code: 'bn-IN', name: 'Bengali', nativeLabel: 'বাংলা', recommendedMode: 'modern-colloquial' },
+                                      { code: 'te-IN', name: 'Telugu', nativeLabel: 'తెలుగు', recommendedMode: 'modern-colloquial' },
+                                    ]
+                                ).map((lang) => (
+                                  <button
+                                    key={lang.code}
+                                    type="button"
+                                    disabled={isLocalizing}
+                                    onClick={() => void handleLocalizeVerdict(lang.code)}
+                                    className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition cursor-pointer disabled:opacity-50 ${
+                                      localizedVerdict?.targetLanguageCode === lang.code
+                                        ? 'bg-indigo-600 text-white border-indigo-600'
+                                        : 'bg-white hover:bg-indigo-50 text-slate-700 border-slate-200 hover:border-indigo-300'
+                                    }`}
+                                  >
+                                    {lang.nativeLabel} ({lang.code.split('-')[0]})
+                                  </button>
+                                ))}
+                                {supportedLanguages.length > 6 && (
+                                  <select
+                                    id="mayura-language-select"
+                                    name="mayuraTargetLanguage"
+                                    aria-label="More Mayura v1 languages"
+                                    value={targetLang}
+                                    disabled={isLocalizing}
+                                    onChange={(e) => void handleLocalizeVerdict(e.target.value)}
+                                    className="px-2 py-1 rounded-lg bg-white border border-slate-200 text-[11px] text-slate-700 focus:outline-none focus:border-indigo-500"
+                                  >
+                                    {supportedLanguages.map((lang) => (
+                                      <option key={lang.code} value={lang.code}>
+                                        {lang.name} ({lang.code})
+                                      </option>
+                                    ))}
+                                  </select>
+                                )}
+                              </div>
+
+                              {isLocalizing && (
+                                <div className="flex items-center gap-1.5 text-[11px] text-indigo-700">
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                  Translating verdict &amp; Saved Jar via Sarvam Mayura v1...
+                                </div>
+                              )}
+
+                              {localizeError && (
+                                <div className="text-[11px] text-rose-700">{localizeError}</div>
+                              )}
+
+                              {localizedVerdict && !isLocalizing && (
+                                <div className="p-2.5 rounded-xl bg-white border border-indigo-200 space-y-1.5 text-[11px]">
+                                  <div className="font-bold text-indigo-900">
+                                    {localizedVerdict.localizedVerdictTitle}
+                                  </div>
+                                  <p className="text-slate-700 leading-relaxed">
+                                    {localizedVerdict.localizedJudgeVerdict}
+                                  </p>
+                                  <div className="pt-1 border-t border-slate-100 text-emerald-700 font-semibold">
+                                    {localizedVerdict.localizedSavingsSummary}
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                          )}
                         </div>
                       )}
                     </div>
@@ -532,9 +674,9 @@ export function StepTimelinePanel({
                 case.
               </p>
             ) : (
-              <div className="overflow-x-auto">
+              <div className="overflow-x-auto max-h-56 overflow-y-auto">
                 <table className="w-full text-xs text-left border-collapse">
-                  <thead>
+                  <thead className="sticky top-0 bg-white">
                     <tr className="border-b border-slate-200 text-slate-500 text-[11px]">
                       <th className="py-1.5 pr-3">Case</th>
                       <th className="py-1.5 pr-3">App / Cart</th>
@@ -543,7 +685,7 @@ export function StepTimelinePanel({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {recentCases.slice(0, 6).map((c) => (
+                    {recentCases.map((c) => (
                       <tr key={c.caseId} className="hover:bg-slate-50">
                         <td className="py-2 pr-3 font-mono text-[11px] text-slate-600">
                           {c.caseId}

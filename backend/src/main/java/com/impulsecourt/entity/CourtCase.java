@@ -97,7 +97,7 @@ public class CourtCase {
         this.prismCategory = prismCategory;
         this.prismUrgeScore = prismUrgeScore;
         this.prismEmotionalProbability = prismEmotionalProbability;
-        this.prosecutorOpeningLine = prosecutorOpeningLine;
+        this.prosecutorOpeningLine = truncateSafe(prosecutorOpeningLine, 1180);
         this.createdAt = createdAt;
     }
 
@@ -113,7 +113,7 @@ public class CourtCase {
     public double getPrismEmotionalProbability() { return prismEmotionalProbability; }
     public String getProsecutorOpeningLine() { return prosecutorOpeningLine; }
     public String getDefenseTranscript() { return defenseTranscript; }
-    public void setDefenseTranscript(String defenseTranscript) { this.defenseTranscript = defenseTranscript; }
+    public void setDefenseTranscript(String defenseTranscript) { this.defenseTranscript = truncateSafe(defenseTranscript, 1180); }
     public String getExcuseCategory() { return excuseCategory; }
     public void setExcuseCategory(String excuseCategory) { this.excuseCategory = excuseCategory; }
     public Boolean getPerjuryDetected() { return perjuryDetected; }
@@ -123,9 +123,9 @@ public class CourtCase {
     public String getVerdictSubType() { return verdictSubType; }
     public void setVerdictSubType(String verdictSubType) { this.verdictSubType = verdictSubType; }
     public String getVerdictTitle() { return verdictTitle; }
-    public void setVerdictTitle(String verdictTitle) { this.verdictTitle = verdictTitle; }
+    public void setVerdictTitle(String verdictTitle) { this.verdictTitle = truncateSafe(verdictTitle, 175); }
     public String getJudgeVerdictLine() { return judgeVerdictLine; }
-    public void setJudgeVerdictLine(String judgeVerdictLine) { this.judgeVerdictLine = judgeVerdictLine; }
+    public void setJudgeVerdictLine(String judgeVerdictLine) { this.judgeVerdictLine = truncateSafe(judgeVerdictLine, 1180); }
     public Integer getSavedAmountInr() { return savedAmountInr; }
     public void setSavedAmountInr(Integer savedAmountInr) { this.savedAmountInr = savedAmountInr; }
     public Boolean getCheckoutUnlocked() { return checkoutUnlocked; }
@@ -135,4 +135,11 @@ public class CourtCase {
     public Instant getResolvedAt() { return resolvedAt; }
     public void setResolvedAt(Instant resolvedAt) { this.resolvedAt = resolvedAt; }
     public Instant getCreatedAt() { return createdAt; }
+
+    private static String truncateSafe(String value, int maxLen) {
+        if (value == null || value.length() <= maxLen) {
+            return value;
+        }
+        return value.substring(0, maxLen);
+    }
 }

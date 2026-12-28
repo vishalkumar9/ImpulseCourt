@@ -200,7 +200,11 @@ export function MockDeliveryApp({
                       }`}
                     >
                       {item.name}
-                      {item.quantity > 1 ? ` ×${item.quantity}` : ''}
+                      {item.quantity > 1 &&
+                      !item.name.toLowerCase().includes(`x${item.quantity}`) &&
+                      !item.name.toLowerCase().includes(`×${item.quantity}`)
+                        ? ` ×${item.quantity}`
+                        : ''}
                     </div>
                     <div className="flex items-center gap-1.5 mt-0.5">
                       {isRemoved ? (
