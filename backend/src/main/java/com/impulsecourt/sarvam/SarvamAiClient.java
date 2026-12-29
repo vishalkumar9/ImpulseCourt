@@ -1,6 +1,7 @@
 package com.impulsecourt.sarvam;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.impulsecourt.config.SarvamProperties;
 import com.impulsecourt.entity.TelemetryEvent;
 import com.impulsecourt.repository.TelemetryEventRepository;
@@ -19,6 +20,7 @@ import org.springframework.core.io.ByteArrayResource;
 import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
 import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.util.LinkedMultiValueMap;
@@ -26,21 +28,35 @@ import org.springframework.util.MultiValueMap;
 import org.springframework.web.client.HttpStatusCodeException;
 import org.springframework.web.client.RestClient;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.net.URI;
 import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.zip.GZIPInputStream;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
 
 /**
  * Central Sarvam AI integration client powering ImpulseCourt across all 6 Sarvam products:
@@ -68,6 +84,7 @@ public class SarvamAiClient {
     public static final String SARVAM_VISION_PARSE_URL = "https://api.sarvam.ai/doc-ai/v1/job/parse";
     public static final String SARVAM_VISION_STATUS_URL = "https://api.sarvam.ai/doc-ai/v1/job/{job_id}/status";
     public static final String SARVAM_VISION_RESULTS_URL = "https://api.sarvam.ai/doc-ai/v1/job/{job_id}/results";
+    public static final String SARVAM_VISION_DOWNLOAD_URL = "https://api.sarvam.ai/doc-ai/v1/job/{job_id}/download-url";
     public static final String MAYURA_TRANSLATE_URL = "https://api.sarvam.ai/translate";
 
     private static final String SAARAS_STT_PATH = "/speech-to-text";
@@ -77,7 +94,10 @@ public class SarvamAiClient {
     private static final String SARVAM_VISION_PARSE_PATH = "/doc-ai/v1/job/parse";
     private static final String SARVAM_VISION_STATUS_PATH = "/doc-ai/v1/job/{jobId}/status";
     private static final String SARVAM_VISION_RESULTS_PATH = "/doc-ai/v1/job/{jobId}/results";
+    private static final String SARVAM_VISION_DOWNLOAD_PATH = "/doc-ai/v1/job/{jobId}/download-url";
     private static final String MAYURA_TRANSLATE_PATH = "/translate";
+
+    private static final int MAX_ZIP_UNCOMPRESSED_BYTES = 20 * 1024 * 1024;
 
     private static final int MAYURA_MAX_CHUNK_CHARS = 950;
 
@@ -102,6 +122,8 @@ public class SarvamAiClient {
     private final SarvamProperties properties;
     private final IpRateLimiter rateLimiter;
     private final TelemetryEventRepository telemetryRepository;
+    private final HttpClient rawHttpClient;
+    private final ObjectMapper objectMapper = new ObjectMapper();
     private final RestClient restClient;
 
     // Credit Shield #1: Opening prosecutor audio cache keyed by scenario/text hash
@@ -118,10 +140,11 @@ public class SarvamAiClient {
         this.rateLimiter = rateLimiter;
         this.telemetryRepository = telemetryRepository;
 
-        HttpClient jdkClient = HttpClient.newBuilder()
+        this.rawHttpClient = HttpClient.newBuilder()
                 .connectTimeout(Duration.ofMillis(Math.max(1000, properties.connectTimeoutMs())))
+                .followRedirects(HttpClient.Redirect.NORMAL)
                 .build();
-        JdkClientHttpRequestFactory requestFactory = new JdkClientHttpRequestFactory(jdkClient);
+        JdkClientHttpRequestFactory requestFactory = new JdkClientHttpRequestFactory(this.rawHttpClient);
         requestFactory.setReadTimeout(Duration.ofMillis(Math.max(2000, properties.readTimeoutMs())));
 
         String baseUrl = (properties.baseUrl() == null || properties.baseUrl().isBlank())
@@ -432,11 +455,80 @@ public class SarvamAiClient {
         }
     }
 
+    /**
+     * Low-temperature structured JSON extraction helper backed by Sarvam 105B Conversations.
+     * Returns {@link Optional#empty()} when live mode is disabled or if the call fails.
+     */
+    public Optional<String> extractStructuredJson(
+            String caseId,
+            String systemPrompt,
+            String userPrompt,
+            String clientIp
+    ) {
+        if (!properties.isLiveEnabled()) {
+            return Optional.empty();
+        }
+        String model = properties.models().chat();
+        long startNanos = System.nanoTime();
+        rateLimiter.checkAndConsume(clientIp);
+
+        try {
+            List<Map<String, String>> messages = List.of(
+                    Map.of("role", "system", "content", systemPrompt),
+                    Map.of("role", "user", "content", userPrompt)
+            );
+            JsonNode response;
+            try {
+                response = callSarvamChat(SARVAM_105B_CHAT_PATH, model, messages, 0.1, 1024);
+            } catch (HttpStatusCodeException ex) {
+                int code = ex.getStatusCode().value();
+                if (code == 404 || code == 422) {
+                    log.warn("Sarvam 105B /v2 returned HTTP {} for structured JSON ({}); retrying /v1/chat/completions",
+                            code, truncate(ex.getResponseBodyAsString(), 200));
+                    response = callSarvamChat("/v1/chat/completions", model, messages, 0.1, 1024);
+                } else {
+                    throw ex;
+                }
+            }
+
+            long latencyMs = elapsedMs(startNanos);
+            String content = "";
+            if (response != null && response.path("choices").isArray() && !response.path("choices").isEmpty()) {
+                content = response.path("choices").get(0).path("message").path("content").asText("").trim();
+            }
+            if (content.isBlank()) {
+                throw new IllegalStateException("Empty JSON extraction content returned by Sarvam 105B");
+            }
+            recordTelemetry(caseId, "Sarvam 105B Conversations", model, SARVAM_105B_CHAT_URL, latencyMs,
+                    ExecutionMode.LIVE, true, "structured_json chars=" + content.length());
+            return Optional.of(content);
+        } catch (Exception ex) {
+            long latencyMs = elapsedMs(startNanos);
+            String errDetail = ex instanceof HttpStatusCodeException httpEx
+                    ? "HTTP " + httpEx.getStatusCode().value() + ": " + httpEx.getResponseBodyAsString()
+                    : ex.getMessage();
+            log.warn("Sarvam 105B structured JSON extraction failed ({})", truncate(errDetail, 240));
+            recordTelemetry(caseId, "Sarvam 105B Conversations", model, SARVAM_105B_CHAT_URL, latencyMs,
+                    ExecutionMode.FALLBACK, false, "Structured JSON error: " + truncate(errDetail, 180));
+            return Optional.empty();
+        }
+    }
+
     private JsonNode callSarvamChat(String path, String model, List<Map<String, String>> messages) {
+        return callSarvamChat(path, model, messages, 0.6, 1024);
+    }
+
+    private JsonNode callSarvamChat(
+            String path,
+            String model,
+            List<Map<String, String>> messages,
+            double temperature,
+            int maxTokens
+    ) {
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("model", model);
-        payload.put("temperature", 0.6);
-        payload.put("max_tokens", 1024);
+        payload.put("temperature", temperature);
+        payload.put("max_tokens", maxTokens);
         payload.put("messages", messages);
 
         return restClient.post()
@@ -743,7 +835,7 @@ public class SarvamAiClient {
 
         if (!properties.isLiveEnabled()) {
             long latencyMs = elapsedMs(startNanos);
-            VisionParseResult fallback = buildFallbackVision(effectiveFilename, hintText, latencyMs, model);
+            VisionParseResult fallback = buildFallbackVision(effectiveFilename, hintText, latencyMs, model, "completed");
             recordTelemetry(caseId, "Sarvam Vision", model, SARVAM_VISION_PARSE_URL, latencyMs,
                     ExecutionMode.FALLBACK, true, "Offline dev fallback OCR (file=" + effectiveFilename + ")");
             return fallback;
@@ -752,26 +844,19 @@ public class SarvamAiClient {
         rateLimiter.checkAndConsume(clientIp);
 
         try {
-            MultiValueMap<String, Object> multipartBody = new LinkedMultiValueMap<>();
-            ByteArrayResource fileResource = new ByteArrayResource(fileBytes) {
-                @Override
-                public String getFilename() {
-                    return effectiveFilename;
+            JsonNode submitResponse;
+            try {
+                submitResponse = submitVisionParseJob(fileBytes, effectiveFilename, effectiveLanguage, outputFormat);
+            } catch (HttpStatusCodeException ex) {
+                int code = ex.getStatusCode().value();
+                if (code == 400 || code == 422) {
+                    log.warn("Sarvam Vision parse rejected output_format='{}' (HTTP {}: {}); retrying without output_format",
+                            outputFormat, code, truncate(ex.getResponseBodyAsString(), 220));
+                    submitResponse = submitVisionParseJob(fileBytes, effectiveFilename, effectiveLanguage, null);
+                } else {
+                    throw ex;
                 }
-            };
-            HttpHeaders partHeaders = new HttpHeaders();
-            partHeaders.setContentType(resolveDocumentMediaType(effectiveFilename));
-            multipartBody.add("file", new HttpEntity<>(fileResource, partHeaders));
-            multipartBody.add("language", effectiveLanguage);
-            multipartBody.add("output_format", outputFormat);
-
-            JsonNode submitResponse = restClient.post()
-                    .uri(SARVAM_VISION_PARSE_PATH)
-                    .header("api-subscription-key", properties.apiKey())
-                    .contentType(MediaType.MULTIPART_FORM_DATA)
-                    .body(multipartBody)
-                    .retrieve()
-                    .body(JsonNode.class);
+            }
 
             String jobId = submitResponse != null ? submitResponse.path("job_id").asText("") : "";
             if (jobId.isBlank()) {
@@ -780,7 +865,11 @@ public class SarvamAiClient {
 
             int maxAttempts = Math.max(1, visionCfg.maxPollAttempts());
             long pollIntervalMs = Math.max(100, visionCfg.pollIntervalMs());
-            String jobStatus = submitResponse.path("status").asText("pending").toLowerCase(Locale.ROOT);
+            String initialStatus = submitResponse.path("status").asText("");
+            if (initialStatus.isBlank()) {
+                initialStatus = submitResponse.path("job_state").asText("pending");
+            }
+            String jobStatus = initialStatus.toLowerCase(Locale.ROOT);
             int pagesProcessed = 1;
             int pollAttempts = 0;
 
@@ -791,11 +880,13 @@ public class SarvamAiClient {
                 if (pollAttempts > 1) {
                     Thread.sleep(pollIntervalMs);
                 }
-                JsonNode statusResponse = restClient.get()
+                ResponseEntity<byte[]> statusEntity = restClient.get()
                         .uri(SARVAM_VISION_STATUS_PATH, jobId)
                         .header("api-subscription-key", properties.apiKey())
+                        .header(HttpHeaders.ACCEPT_ENCODING, "identity")
                         .retrieve()
-                        .body(JsonNode.class);
+                        .toEntity(byte[].class);
+                JsonNode statusResponse = parseJsonResponseBytes("GET /doc-ai/v1/job/" + jobId + "/status", statusEntity);
 
                 if (statusResponse != null) {
                     String nextStatus = statusResponse.path("status").asText("");
@@ -807,30 +898,79 @@ public class SarvamAiClient {
 
                     if ("failed".equals(jobStatus) || "rejected".equals(jobStatus)) {
                         String errMsg = statusResponse.path("error_message").asText("Document AI job " + jobStatus);
-                        throw new IllegalStateException("Sarvam Vision job " + jobId + " failed: " + errMsg);
+                        throw new SarvamUpstreamException("Sarvam Vision job " + jobId + " failed: " + errMsg);
                     }
                 }
             }
 
             if (!"completed".equals(jobStatus) && !"partially_completed".equals(jobStatus)) {
-                throw new IllegalStateException("Sarvam Vision job " + jobId + " timed out in state: " + jobStatus);
+                throw new SarvamUpstreamException("Sarvam Vision job " + jobId + " timed out in state: " + jobStatus);
             }
 
-            JsonNode resultsResponse = restClient.get()
-                    .uri(SARVAM_VISION_RESULTS_PATH, jobId)
-                    .header("api-subscription-key", properties.apiKey())
-                    .retrieve()
-                    .body(JsonNode.class);
+            String extractedText = "";
+            String resultsErr = null;
+            // Attempt 1: GET /doc-ai/v1/job/{job_id}/results (handles JSON, gzip, ZIP, Markdown, or HTML)
+            try {
+                ResponseEntity<byte[]> resultsEntity = restClient.get()
+                        .uri(SARVAM_VISION_RESULTS_PATH, jobId)
+                        .header("api-subscription-key", properties.apiKey())
+                        .header(HttpHeaders.ACCEPT_ENCODING, "identity")
+                        .retrieve()
+                        .toEntity(byte[].class);
+                String contentType = resultsEntity.getHeaders().getFirst(HttpHeaders.CONTENT_TYPE);
+                String contentEncoding = resultsEntity.getHeaders().getFirst(HttpHeaders.CONTENT_ENCODING);
+                extractedText = extractTextFromVisionPayload(
+                        "GET /results",
+                        resultsEntity.getBody(),
+                        contentType,
+                        contentEncoding
+                );
+                if (extractedText.isBlank()) {
+                    resultsErr = "GET /results returned empty text (status="
+                            + resultsEntity.getStatusCode().value()
+                            + ", contentType=" + contentType
+                            + ", contentEncoding=" + contentEncoding
+                            + ", bytes=" + (resultsEntity.getBody() == null ? 0 : resultsEntity.getBody().length) + ")";
+                }
+            } catch (Exception ex) {
+                resultsErr = formatUpstreamError("GET /results", ex);
+                log.warn("Sarvam Vision job {} /results extraction failed ({}); trying /download-url",
+                        jobId, truncate(resultsErr, 300));
+            }
 
-            String extractedText = extractVisionTextFromResults(resultsResponse);
+            // Attempt 2: GET /doc-ai/v1/job/{job_id}/download-url -> download presigned ZIP/file
+            String downloadErr = null;
             if (extractedText.isBlank()) {
-                throw new IllegalStateException("Sarvam Vision returned empty parsed text for job " + jobId);
+                try {
+                    extractedText = downloadPresignedVisionResult(jobId);
+                    if (extractedText.isBlank()) {
+                        downloadErr = "GET /download-url returned a file with no readable text";
+                    }
+                } catch (Exception ex) {
+                    downloadErr = formatUpstreamError("GET /download-url", ex);
+                    log.warn("Sarvam Vision job {} /download-url fallback failed ({})",
+                            jobId, truncate(downloadErr, 300));
+                }
+            }
+
+            if (extractedText.isBlank()) {
+                throw new SarvamUpstreamException(
+                        "Sarvam Vision job " + jobId + " completed but no OCR text could be extracted. "
+                                + "results=[" + truncate(resultsErr, 220) + "] "
+                                + "download-url=[" + truncate(downloadErr, 220) + "]"
+                );
+            }
+
+            String cleanedText = stripVerboseImageCaptions(extractedText);
+            if (!cleanedText.isBlank()) {
+                extractedText = cleanedText;
             }
 
             long latencyMs = elapsedMs(startNanos);
             recordTelemetry(caseId, "Sarvam Vision", model, SARVAM_VISION_PARSE_URL, latencyMs,
                     ExecutionMode.LIVE, true,
-                    "jobId=" + jobId + ", status=" + jobStatus + ", polls=" + pollAttempts + ", pages=" + pagesProcessed);
+                    "jobId=" + jobId + ", status=" + jobStatus + ", polls=" + pollAttempts + ", pages=" + pagesProcessed
+                            + ", chars=" + extractedText.length());
 
             return new VisionParseResult(
                     jobId,
@@ -846,17 +986,327 @@ public class SarvamAiClient {
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
             long latencyMs = elapsedMs(startNanos);
-            log.warn("Sarvam Vision polling interrupted; using offline fallback");
+            log.warn("Sarvam Vision polling interrupted");
             recordTelemetry(caseId, "Sarvam Vision", model, SARVAM_VISION_PARSE_URL, latencyMs,
-                    ExecutionMode.FALLBACK, false, "Polling interrupted");
-            return buildFallbackVision(effectiveFilename, hintText, latencyMs, model);
+                    ExecutionMode.LIVE, false, "Polling interrupted");
+            throw new SarvamUpstreamException("Sarvam Vision OCR polling was interrupted. Please retry.", ex);
+        } catch (SarvamUpstreamException ex) {
+            long latencyMs = elapsedMs(startNanos);
+            log.warn("Sarvam Vision live call failed ({})", truncate(ex.getMessage(), 420));
+            recordTelemetry(caseId, "Sarvam Vision", model, SARVAM_VISION_PARSE_URL, latencyMs,
+                    ExecutionMode.LIVE, false, "Live OCR error: " + truncate(ex.getMessage(), 320));
+            throw ex;
         } catch (Exception ex) {
             long latencyMs = elapsedMs(startNanos);
-            log.warn("Sarvam Vision live call failed ({}); using offline fallback", ex.getMessage());
+            String errDetail = formatUpstreamError("Sarvam Vision", ex);
+            log.warn("Sarvam Vision live call failed ({})", truncate(errDetail, 420));
             recordTelemetry(caseId, "Sarvam Vision", model, SARVAM_VISION_PARSE_URL, latencyMs,
-                    ExecutionMode.FALLBACK, false, "Upstream fallback: " + truncate(ex.getMessage(), 180));
-            return buildFallbackVision(effectiveFilename, hintText, latencyMs, model);
+                    ExecutionMode.LIVE, false, "Live OCR error: " + truncate(errDetail, 320));
+            throw new SarvamUpstreamException("Sarvam Vision OCR failed: " + truncate(errDetail, 360), ex);
         }
+    }
+
+    private JsonNode submitVisionParseJob(
+            byte[] fileBytes,
+            String effectiveFilename,
+            String effectiveLanguage,
+            String outputFormat
+    ) {
+        MultiValueMap<String, Object> multipartBody = new LinkedMultiValueMap<>();
+        ByteArrayResource fileResource = new ByteArrayResource(fileBytes) {
+            @Override
+            public String getFilename() {
+                return effectiveFilename;
+            }
+        };
+        HttpHeaders partHeaders = new HttpHeaders();
+        partHeaders.setContentType(resolveDocumentMediaType(effectiveFilename));
+        multipartBody.add("file", new HttpEntity<>(fileResource, partHeaders));
+        multipartBody.add("language", effectiveLanguage);
+        if (outputFormat != null && !outputFormat.isBlank()) {
+            multipartBody.add("output_format", outputFormat);
+        }
+
+        ResponseEntity<byte[]> entity = restClient.post()
+                .uri(SARVAM_VISION_PARSE_PATH)
+                .header("api-subscription-key", properties.apiKey())
+                .header(HttpHeaders.ACCEPT_ENCODING, "identity")
+                .contentType(MediaType.MULTIPART_FORM_DATA)
+                .body(multipartBody)
+                .retrieve()
+                .toEntity(byte[].class);
+        return parseJsonResponseBytes("POST /doc-ai/v1/job/parse", entity);
+    }
+
+    private String downloadPresignedVisionResult(String jobId) throws IOException, InterruptedException {
+        ResponseEntity<byte[]> urlEntity = restClient.get()
+                .uri(SARVAM_VISION_DOWNLOAD_PATH, jobId)
+                .header("api-subscription-key", properties.apiKey())
+                .header(HttpHeaders.ACCEPT_ENCODING, "identity")
+                .retrieve()
+                .toEntity(byte[].class);
+        JsonNode urlJson = parseJsonResponseBytes("GET /doc-ai/v1/job/" + jobId + "/download-url", urlEntity);
+        String presignedUrl = urlJson.path("url").asText("").trim();
+        if (presignedUrl.isBlank()) {
+            throw new SarvamUpstreamException("GET /download-url did not return a presigned url (keys="
+                    + summarizeJsonKeys(urlJson) + ")");
+        }
+
+        HttpRequest.Builder reqBuilder = HttpRequest.newBuilder(URI.create(presignedUrl))
+                .timeout(Duration.ofMillis(Math.max(2000, properties.readTimeoutMs())))
+                .GET();
+        JsonNode headersNode = urlJson.path("headers");
+        if (headersNode.isObject()) {
+            headersNode.fields().forEachRemaining(entry -> {
+                String k = entry.getKey();
+                if (k != null && !k.equalsIgnoreCase("api-subscription-key")
+                        && !k.equalsIgnoreCase("host")
+                        && !k.equalsIgnoreCase("content-length")) {
+                    reqBuilder.header(k, entry.getValue().asText(""));
+                }
+            });
+        }
+
+        HttpResponse<byte[]> downloadResponse = rawHttpClient.send(
+                reqBuilder.build(),
+                HttpResponse.BodyHandlers.ofByteArray()
+        );
+        if (downloadResponse.statusCode() < 200 || downloadResponse.statusCode() >= 300) {
+            String bodyPreview = previewPayload(downloadResponse.body());
+            throw new SarvamUpstreamException("Presigned download returned HTTP "
+                    + downloadResponse.statusCode() + ": " + bodyPreview);
+        }
+
+        String contentType = downloadResponse.headers().firstValue("content-type").orElse("");
+        String contentEncoding = downloadResponse.headers().firstValue("content-encoding").orElse("");
+        return extractTextFromVisionPayload(
+                "presigned download",
+                downloadResponse.body(),
+                contentType,
+                contentEncoding
+        );
+    }
+
+    private JsonNode parseJsonResponseBytes(String stepLabel, ResponseEntity<byte[]> entity) {
+        byte[] raw = entity.getBody() == null ? new byte[0] : entity.getBody();
+        String contentType = entity.getHeaders().getFirst(HttpHeaders.CONTENT_TYPE);
+        String contentEncoding = entity.getHeaders().getFirst(HttpHeaders.CONTENT_ENCODING);
+        try {
+            byte[] decoded = decompressIfGzip(raw, contentEncoding);
+            if (decoded.length == 0) {
+                throw new IOException("empty response body");
+            }
+            return objectMapper.readTree(new String(decoded, StandardCharsets.UTF_8));
+        } catch (Exception ex) {
+            throw new SarvamUpstreamException(
+                    stepLabel + " returned non-JSON/unreadable body (HTTP "
+                            + entity.getStatusCode().value()
+                            + ", contentType=" + contentType
+                            + ", contentEncoding=" + contentEncoding
+                            + ", bytes=" + raw.length
+                            + ", preview=" + previewPayload(raw) + "): " + ex.getMessage(),
+                    ex
+            );
+        }
+    }
+
+    private String extractTextFromVisionPayload(
+            String stepLabel,
+            byte[] rawBytes,
+            String contentType,
+            String contentEncoding
+    ) throws IOException {
+        if (rawBytes == null || rawBytes.length == 0) {
+            return "";
+        }
+        byte[] decoded = decompressIfGzip(rawBytes, contentEncoding);
+        if (decoded.length == 0) {
+            return "";
+        }
+        if (isZipBytes(decoded)) {
+            return extractTextFromZip(decoded, objectMapper);
+        }
+
+        String text = new String(decoded, StandardCharsets.UTF_8).trim();
+        if (text.isEmpty()) {
+            return "";
+        }
+
+        String lowerCt = contentType == null ? "" : contentType.toLowerCase(Locale.ROOT);
+        if (text.startsWith("{") || text.startsWith("[") || lowerCt.contains("json")) {
+            try {
+                JsonNode json = objectMapper.readTree(text);
+                String extracted = extractVisionTextFromResults(json);
+                if (!extracted.isBlank()) {
+                    return extracted;
+                }
+                if (json.hasNonNull("url") || json.hasNonNull("download_url")) {
+                    return "";
+                }
+                log.warn("Sarvam Vision {} returned JSON with no extracted text (keys={})",
+                        stepLabel, summarizeJsonKeys(json));
+                return "";
+            } catch (Exception ex) {
+                log.warn("Sarvam Vision {} claimed JSON ({}) but failed to parse ({}); preview={}",
+                        stepLabel, contentType, ex.getMessage(), previewPayload(decoded));
+                if (text.startsWith("<")) {
+                    return stripHtmlToLines(text);
+                }
+                if (!looksBinary(decoded)) {
+                    return text;
+                }
+                throw new SarvamUpstreamException(stepLabel + " returned unreadable payload (contentType="
+                        + contentType + ", bytes=" + decoded.length + ", preview=" + previewPayload(decoded) + ")", ex);
+            }
+        }
+
+        if (text.startsWith("<") || lowerCt.contains("html")) {
+            return stripHtmlToLines(text);
+        }
+        return text;
+    }
+
+    static byte[] decompressIfGzip(byte[] rawBytes, String contentEncoding) throws IOException {
+        if (rawBytes == null || rawBytes.length == 0) {
+            return new byte[0];
+        }
+        boolean headerSaysGzip = contentEncoding != null
+                && contentEncoding.toLowerCase(Locale.ROOT).contains("gzip");
+        boolean magicSaysGzip = rawBytes.length >= 2
+                && (rawBytes[0] & 0xff) == 0x1f
+                && (rawBytes[1] & 0xff) == 0x8b;
+        if (!headerSaysGzip && !magicSaysGzip) {
+            return rawBytes;
+        }
+        try (GZIPInputStream gis = new GZIPInputStream(new ByteArrayInputStream(rawBytes));
+             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            gis.transferTo(out);
+            return out.toByteArray();
+        }
+    }
+
+    static boolean isZipBytes(byte[] bytes) {
+        return bytes != null && bytes.length >= 4
+                && bytes[0] == 0x50
+                && bytes[1] == 0x4b
+                && bytes[2] == 0x03
+                && bytes[3] == 0x04;
+    }
+
+    static String extractTextFromZip(byte[] zipBytes, ObjectMapper mapper) throws IOException {
+        Map<String, String> mdOrTxt = new TreeMap<>();
+        Map<String, String> jsonEntries = new TreeMap<>();
+        Map<String, String> htmlEntries = new TreeMap<>();
+        int totalRead = 0;
+
+        try (ZipInputStream zis = new ZipInputStream(new ByteArrayInputStream(zipBytes))) {
+            ZipEntry entry;
+            byte[] buf = new byte[8192];
+            while ((entry = zis.getNextEntry()) != null) {
+                if (entry.isDirectory()) {
+                    continue;
+                }
+                String entryName = entry.getName();
+                String baseName = entryName.contains("/")
+                        ? entryName.substring(entryName.lastIndexOf('/') + 1)
+                        : entryName;
+                String lowerBase = baseName.toLowerCase(Locale.ROOT);
+
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                int len;
+                while ((len = zis.read(buf)) > 0) {
+                    totalRead += len;
+                    if (totalRead > MAX_ZIP_UNCOMPRESSED_BYTES) {
+                        throw new IOException("ZIP archive exceeds 20 MB uncompressed safety limit");
+                    }
+                    out.write(buf, 0, len);
+                }
+                String content = out.toString(StandardCharsets.UTF_8).trim();
+                if (content.isEmpty()) {
+                    continue;
+                }
+
+                if (lowerBase.endsWith(".md") || lowerBase.endsWith(".txt")) {
+                    mdOrTxt.put(entryName, content);
+                } else if (lowerBase.endsWith(".json") && !"manifest.json".equals(lowerBase)) {
+                    jsonEntries.put(entryName, content);
+                } else if (lowerBase.endsWith(".html") || lowerBase.endsWith(".htm")) {
+                    htmlEntries.put(entryName, content);
+                }
+            }
+        }
+
+        if (!mdOrTxt.isEmpty()) {
+            return String.join("\n", mdOrTxt.values()).trim();
+        }
+        if (!jsonEntries.isEmpty()) {
+            List<String> extractedParts = new ArrayList<>();
+            for (String jsonText : jsonEntries.values()) {
+                try {
+                    String part = extractVisionTextFromResults(mapper.readTree(jsonText));
+                    if (!part.isBlank()) {
+                        extractedParts.add(part);
+                    }
+                } catch (Exception ex) {
+                    log.debug("Skipping non-parseable ZIP JSON entry: {}", ex.getMessage());
+                }
+            }
+            if (!extractedParts.isEmpty()) {
+                return String.join("\n", extractedParts).trim();
+            }
+        }
+        if (!htmlEntries.isEmpty()) {
+            List<String> htmlParts = new ArrayList<>();
+            for (String html : htmlEntries.values()) {
+                String stripped = stripHtmlToLines(html);
+                if (!stripped.isBlank()) {
+                    htmlParts.add(stripped);
+                }
+            }
+            if (!htmlParts.isEmpty()) {
+                return String.join("\n", htmlParts).trim();
+            }
+        }
+        return "";
+    }
+
+    private static String formatUpstreamError(String step, Exception ex) {
+        if (ex instanceof HttpStatusCodeException httpEx) {
+            return step + " HTTP " + httpEx.getStatusCode().value() + ": "
+                    + truncate(httpEx.getResponseBodyAsString(), 240);
+        }
+        return step + ": " + (ex.getMessage() == null ? ex.getClass().getSimpleName() : ex.getMessage());
+    }
+
+    private static boolean looksBinary(byte[] bytes) {
+        int inspect = Math.min(bytes.length, 64);
+        int nonPrintable = 0;
+        for (int i = 0; i < inspect; i++) {
+            int b = bytes[i] & 0xff;
+            if (b == 0 || (b < 0x09) || (b > 0x0d && b < 0x20)) {
+                nonPrintable++;
+            }
+        }
+        return inspect > 0 && nonPrintable > (inspect / 4);
+    }
+
+    private static String previewPayload(byte[] bytes) {
+        if (bytes == null || bytes.length == 0) {
+            return "<empty>";
+        }
+        if (looksBinary(bytes)) {
+            int len = Math.min(bytes.length, 16);
+            StringBuilder hex = new StringBuilder("hex:");
+            for (int i = 0; i < len; i++) {
+                hex.append(String.format("%02x", bytes[i] & 0xff));
+            }
+            return hex.toString();
+        }
+        String text = new String(bytes, StandardCharsets.UTF_8)
+                .replace('\r', ' ')
+                .replace('\n', ' ')
+                .trim();
+        return truncate(text, 160);
     }
 
     /**
@@ -1147,13 +1597,139 @@ public class SarvamAiClient {
         return MediaType.IMAGE_PNG;
     }
 
+    private static final List<String> VISION_DIRECT_TEXT_KEYS = List.of(
+            "markdown", "text", "content", "extracted_text",
+            "markdown_content", "plain_text", "raw_text", "value"
+    );
+
+    private static final List<String> VISION_CONTAINER_KEYS = List.of(
+            "documents", "pages", "text_blocks", "blocks", "lines", "elements", "items",
+            "result", "results", "data", "outputs", "output", "paragraphs", "sections",
+            "tables", "rows", "cells", "spans", "words", "chunks", "content_blocks"
+    );
+
+    private static final Set<String> VISION_METADATA_SKIP_KEYS = Set.of(
+            "job_id", "run_id", "status", "job_state", "type", "layout", "language", "language_code",
+            "bounding_box", "bbox", "coordinates", "usage", "error", "error_message",
+            "created_at", "updated_at", "page_number", "reading_order", "confidence",
+            "id", "file_name", "filename", "mime_type", "format", "url", "download_url", "request_id"
+    );
+
     static String extractVisionTextFromResults(JsonNode resultsResponse) {
         if (resultsResponse == null || resultsResponse.isNull() || resultsResponse.isMissingNode()) {
             return "";
         }
         List<String> collected = new ArrayList<>();
         collectVisionTextLines(resultsResponse, collected);
+        if (collected.isEmpty()) {
+            collectFallbackVisionStrings(resultsResponse, collected);
+        }
         return String.join("\n", collected).trim();
+    }
+
+    private static final Set<String> VISION_IMAGE_LAYOUT_TYPES = Set.of(
+            "image", "figure", "picture", "graphic", "logo", "icon", "illustration", "image_description"
+    );
+
+    private static final Pattern VLM_CAPTION_START_PATTERN = Pattern.compile(
+            "^(?i)(?:the|this)\\s+image\\s+(?:depicts|contains|features|displays|shows|presents|illustrates)\\b"
+    );
+
+    private static final Pattern VLM_CAPTION_LIST_PATTERN = Pattern.compile("^\\s*(?:\\d+\\.|[-*•])\\s+");
+
+    private static final Pattern VLM_CAPTION_CONTINUATION_PATTERN = Pattern.compile(
+            "^(?i)(?:in summary|in the |to the |by providing|this detailed|overall)"
+    );
+
+    private static final Pattern VLM_STEPPER_DESCRIPTION_PATTERN = Pattern.compile(
+            "(?i)(?:minus sign.{0,60}?(?:number\\s+)?([1-9][0-9]?).{0,60}?plus sign|[\"']\\s*[-–—−]\\s*([1-9][0-9]?)\\s*\\+\\s*[\"'])"
+    );
+
+    /**
+     * Strips verbose Sarvam Vision VLM image/icon descriptions while preserving compact
+     * quantity-stepper tokens such as {@code - 4 +} inferred from stepper icon captions.
+     */
+    public static String stripVerboseImageCaptions(String rawText) {
+        if (rawText == null || rawText.isBlank()) {
+            return "";
+        }
+        List<String> output = new ArrayList<>();
+        StringBuilder captionBuf = new StringBuilder();
+        boolean inCaption = false;
+
+        for (String rawLine : rawText.lines().toList()) {
+            String trimmed = rawLine.trim();
+            if (!inCaption) {
+                if (VLM_CAPTION_START_PATTERN.matcher(trimmed).find()) {
+                    inCaption = true;
+                    captionBuf.setLength(0);
+                    captionBuf.append(trimmed);
+                } else if (!trimmed.isEmpty()) {
+                    output.add(trimmed);
+                }
+                continue;
+            }
+
+            if (isCaptionContinuationLine(trimmed)) {
+                if (!trimmed.isEmpty()) {
+                    captionBuf.append('\n').append(trimmed);
+                }
+                continue;
+            }
+
+            flushStepperFromCaption(captionBuf.toString(), output);
+            captionBuf.setLength(0);
+            inCaption = false;
+
+            if (VLM_CAPTION_START_PATTERN.matcher(trimmed).find()) {
+                inCaption = true;
+                captionBuf.append(trimmed);
+            } else if (!trimmed.isEmpty()) {
+                output.add(trimmed);
+            }
+        }
+
+        if (inCaption) {
+            flushStepperFromCaption(captionBuf.toString(), output);
+        }
+
+        return String.join("\n", output).trim();
+    }
+
+    private static boolean isCaptionContinuationLine(String trimmed) {
+        return trimmed.isEmpty()
+                || trimmed.startsWith("#")
+                || trimmed.contains("**")
+                || trimmed.length() >= 65
+                || VLM_CAPTION_LIST_PATTERN.matcher(trimmed).find()
+                || VLM_CAPTION_CONTINUATION_PATTERN.matcher(trimmed).find();
+    }
+
+    private static void flushStepperFromCaption(String captionText, List<String> output) {
+        Matcher matcher = VLM_STEPPER_DESCRIPTION_PATTERN.matcher(captionText);
+        if (matcher.find()) {
+            String qty = matcher.group(1) != null ? matcher.group(1) : matcher.group(2);
+            if (qty != null && !qty.isBlank()) {
+                output.add("- " + qty + " +");
+            }
+        }
+    }
+
+    private static String extractStepperFromBlockIfPresent(JsonNode node) {
+        for (String key : VISION_DIRECT_TEXT_KEYS) {
+            JsonNode field = node.get(key);
+            if (field != null && field.isTextual()) {
+                String value = field.asText("");
+                Matcher m = VLM_STEPPER_DESCRIPTION_PATTERN.matcher(value);
+                if (m.find()) {
+                    String qty = m.group(1) != null ? m.group(1) : m.group(2);
+                    if (qty != null && !qty.isBlank()) {
+                        return "- " + qty + " +";
+                    }
+                }
+            }
+        }
+        return null;
     }
 
     private static void collectVisionTextLines(JsonNode node, List<String> out) {
@@ -1169,9 +1745,17 @@ public class SarvamAiClient {
         if (!node.isObject()) {
             return;
         }
+        String layoutType = node.path("layout").asText("").trim().toLowerCase(Locale.ROOT);
+        if (VISION_IMAGE_LAYOUT_TYPES.contains(layoutType)) {
+            String stepper = extractStepperFromBlockIfPresent(node);
+            if (stepper != null) {
+                out.add(stepper);
+            }
+            return;
+        }
         // Prefer direct markdown / text / content leaf fields if present on a block or page
         boolean matchedDirectLeaf = false;
-        for (String key : List.of("markdown", "text", "content", "extracted_text")) {
+        for (String key : VISION_DIRECT_TEXT_KEYS) {
             JsonNode field = node.get(key);
             if (field != null && field.isTextual()) {
                 String value = field.asText("").trim();
@@ -1181,19 +1765,128 @@ public class SarvamAiClient {
                 }
             }
         }
-        // Recurse into structured containers (documents -> pages -> blocks / lines / elements)
-        for (String containerKey : List.of("documents", "pages", "blocks", "lines", "elements", "items", "result", "data")) {
+        // Fall back to HTML fields only when no plain/markdown text leaf was found on this node
+        if (!matchedDirectLeaf) {
+            for (String htmlKey : List.of("html", "html_content")) {
+                JsonNode htmlField = node.get(htmlKey);
+                if (htmlField != null && htmlField.isTextual()) {
+                    String stripped = stripHtmlToLines(htmlField.asText(""));
+                    if (!stripped.isEmpty()) {
+                        out.add(stripped);
+                        matchedDirectLeaf = true;
+                    }
+                }
+            }
+        }
+        // Recurse into structured containers (documents -> pages -> text_blocks / blocks / lines / elements)
+        for (String containerKey : VISION_CONTAINER_KEYS) {
             JsonNode child = node.get(containerKey);
             if (child != null && (child.isArray() || child.isObject())) {
-                if (matchedDirectLeaf && ("blocks".equals(containerKey) || "lines".equals(containerKey))) {
+                if (matchedDirectLeaf && ("blocks".equals(containerKey) || "text_blocks".equals(containerKey)
+                        || "lines".equals(containerKey))) {
                     continue;
                 }
-                collectVisionTextLines(child, out);
+                if (child.isArray() && ("text_blocks".equals(containerKey) || "blocks".equals(containerKey))) {
+                    for (JsonNode block : sortBlocksByReadingOrder(child)) {
+                        collectVisionTextLines(block, out);
+                    }
+                } else {
+                    collectVisionTextLines(child, out);
+                }
             }
         }
     }
 
-    private VisionParseResult buildFallbackVision(String filename, String hintText, long latencyMs, String model) {
+    private static List<JsonNode> sortBlocksByReadingOrder(JsonNode arrayNode) {
+        List<JsonNode> elements = new ArrayList<>(arrayNode.size());
+        boolean hasNumericOrder = false;
+        for (JsonNode element : arrayNode) {
+            elements.add(element);
+            if (element != null && element.isObject() && element.has("reading_order")
+                    && element.get("reading_order").isNumber()) {
+                hasNumericOrder = true;
+            }
+        }
+        if (hasNumericOrder) {
+            elements.sort(Comparator.comparingInt(el ->
+                    (el != null && el.isObject() && el.has("reading_order") && el.get("reading_order").isNumber())
+                            ? el.get("reading_order").asInt()
+                            : Integer.MAX_VALUE
+            ));
+        }
+        return elements;
+    }
+
+    private static void collectFallbackVisionStrings(JsonNode node, List<String> out) {
+        if (node == null || node.isNull() || node.isMissingNode()) {
+            return;
+        }
+        if (node.isArray()) {
+            for (JsonNode item : node) {
+                collectFallbackVisionStrings(item, out);
+            }
+            return;
+        }
+        if (!node.isObject()) {
+            return;
+        }
+        node.fields().forEachRemaining(entry -> {
+            String key = entry.getKey().toLowerCase(Locale.ROOT);
+            if (VISION_METADATA_SKIP_KEYS.contains(key)) {
+                return;
+            }
+            JsonNode value = entry.getValue();
+            if (value.isTextual()) {
+                String text = ("html".equals(key) || "html_content".equals(key))
+                        ? stripHtmlToLines(value.asText(""))
+                        : value.asText("").trim();
+                if (!text.isEmpty()) {
+                    out.add(text);
+                }
+            } else if (value.isArray() || value.isObject()) {
+                collectFallbackVisionStrings(value, out);
+            }
+        });
+    }
+
+    private static String stripHtmlToLines(String html) {
+        if (html == null || html.isBlank()) {
+            return "";
+        }
+        String text = html
+                .replaceAll("(?i)<br\\s*/?>", "\n")
+                .replaceAll("(?i)</(?:p|div|tr|li|h[1-6])>", "\n")
+                .replaceAll("(?i)</td>\\s*<td[^>]*>", " ")
+                .replaceAll("<[^>]+>", "")
+                .replace("&amp;", "&")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&nbsp;", " ")
+                .replace("&#8377;", "₹")
+                .replace("&quot;", "\"");
+        List<String> lines = text.lines()
+                .map(String::trim)
+                .filter(l -> !l.isEmpty())
+                .toList();
+        return String.join("\n", lines);
+    }
+
+    private static String summarizeJsonKeys(JsonNode node) {
+        if (node == null || !node.isObject()) {
+            return node == null ? "null" : node.getNodeType().name();
+        }
+        List<String> keys = new ArrayList<>();
+        node.fieldNames().forEachRemaining(keys::add);
+        return keys.toString();
+    }
+
+    private VisionParseResult buildFallbackVision(
+            String filename,
+            String hintText,
+            long latencyMs,
+            String model,
+            String statusLabel
+    ) {
         String lower = filename == null ? "" : filename.toLowerCase(Locale.ROOT);
         String ocrText;
         if (hintText != null && !hintText.isBlank()) {
@@ -1251,7 +1944,7 @@ public class SarvamAiClient {
         }
         return new VisionParseResult(
                 "fallback-vision-" + UUID.randomUUID().toString().substring(0, 8),
-                "completed",
+                (statusLabel == null || statusLabel.isBlank()) ? "completed" : statusLabel,
                 ocrText,
                 1,
                 1,

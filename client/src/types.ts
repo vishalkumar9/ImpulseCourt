@@ -322,7 +322,8 @@ export interface LocalizedVerdictResponse {
 
 export interface VisionParseResult {
   jobId: string;
-  status: string;
+  jobStatus: string;
+  status?: string;
   extractedText: string;
   pagesProcessed: number;
   pollAttempts: number;
