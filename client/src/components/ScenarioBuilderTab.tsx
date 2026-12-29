@@ -6,6 +6,7 @@ import {
   Camera,
   CheckCircle2,
   Loader2,
+  Minus,
   Plus,
   Receipt,
   Sliders,
@@ -212,6 +213,19 @@ export function ScenarioBuilderTab({
   const handleRemoveItem = (idx: number) => {
     if (items.length <= 1) return;
     setItems((prev) => prev.filter((_, i) => i !== idx));
+  };
+
+  const handleAdjustItemQuantity = (idx: number, delta: number) => {
+    setItems((prev) =>
+      prev.map((item, i) => {
+        if (i !== idx) return item;
+        const currentQty = Math.max(1, item.quantity);
+        const nextQty = Math.max(1, currentQty + delta);
+        if (nextQty === currentQty) return item;
+        const nextPrice = Math.max(1, Math.round((item.priceInr * nextQty) / currentQty));
+        return { ...item, quantity: nextQty, priceInr: nextPrice };
+      })
+    );
   };
 
   const loadLowCravingSample = () => {
@@ -608,6 +622,28 @@ export function ScenarioBuilderTab({
                     </span>
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
+                    <div className="inline-flex items-center rounded-lg border border-slate-200 bg-slate-50">
+                      <button
+                        type="button"
+                        disabled={item.quantity <= 1}
+                        onClick={() => handleAdjustItemQuantity(idx, -1)}
+                        aria-label={`Decrease quantity of ${item.name}`}
+                        className="p-1 text-slate-600 hover:text-indigo-700 disabled:opacity-30 cursor-pointer"
+                      >
+                        <Minus className="w-3 h-3" />
+                      </button>
+                      <span className="px-1.5 font-mono text-[11px] font-bold text-slate-800">
+                        {item.quantity}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => handleAdjustItemQuantity(idx, 1)}
+                        aria-label={`Increase quantity of ${item.name}`}
+                        className="p-1 text-slate-600 hover:text-indigo-700 cursor-pointer"
+                      >
+                        <Plus className="w-3 h-3" />
+                      </button>
+                    </div>
                     <span className="font-mono font-bold text-slate-900">₹{item.priceInr}</span>
                     <button
                       type="button"

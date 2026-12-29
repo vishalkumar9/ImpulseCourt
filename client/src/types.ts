@@ -1,5 +1,5 @@
 export type ExecutionMode = 'LIVE' | 'CACHE' | 'FALLBACK';
-export type PersonaId = 'didi' | 'dadaji' | 'coach';
+export type PersonaId = 'didi' | 'dadaji' | 'coach' | 'maa' | 'gymbro' | 'bestie';
 export type PhoneTab = 'Swiggy' | 'Zomato' | 'Zepto' | 'Fitbit';
 
 export interface CartItem {

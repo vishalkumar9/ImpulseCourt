@@ -26,11 +26,13 @@ import org.springframework.transaction.annotation.Transactional;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Set;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
@@ -96,6 +98,32 @@ public class CourtroomService {
             "(?:\\b\\d+%?\\s*off\\b|(?:rs\\.?|₹)\\s*\\d+\\s*off)",
             Pattern.CASE_INSENSITIVE
     );
+
+    private static final Pattern TARGET_QTY_PATTERN = Pattern.compile(
+            "(?:keep(?:\\s+only|\\s+just)?|only|just|make\\s+it|reduce(?:\\s+[a-z0-9']+){0,3}\\s+to|lower(?:\\s+[a-z0-9']+){0,3}\\s+to|decrease(?:\\s+[a-z0-9']+){0,3}\\s+to|set(?:\\s+[a-z0-9']+){0,3}\\s+to|sirf)\\s+(\\d+|one|two|three|four|five|ek|do|teen|char|paanch)\\b",
+            Pattern.CASE_INSENSITIVE
+    );
+
+    private static final Pattern REMOVE_COUNT_PREFIX_PATTERN = Pattern.compile(
+            "(?:remove|trim|drop|cut|delete|minus|reduce\\s+by|lower\\s+by|decrease\\s+by)\\s+(\\d+|one|two|three|four|five|ek|do|teen|char|paanch)\\b",
+            Pattern.CASE_INSENSITIVE
+    );
+
+    private static final Pattern REMOVE_COUNT_SUFFIX_PATTERN = Pattern.compile(
+            "\\b(\\d+|one|two|three|four|five|ek|do|teen|char|paanch)\\s+(?:hata|kam|remove|trim|drop|less)\\b",
+            Pattern.CASE_INSENSITIVE
+    );
+
+    private static final Set<String> GENERIC_ITEM_TOKENS = Set.of(
+            "item", "items", "cart", "food", "meal", "pack", "full", "large", "medium", "small",
+            "product", "products", "few", "some", "from", "junk", "dessert", "desserts", "addon",
+            "addons", "essential", "essentials", "only", "just", "with", "that", "this", "them",
+            "these", "those", "order", "count", "qty", "quantity", "piece", "pieces", "unit", "units",
+            "please", "want", "need", "make", "keep", "less", "more", "half", "aadha", "adha",
+            "price", "total", "cost"
+    );
+
+    private static final Set<String> SHORT_FOOD_TOKENS = Set.of("tea", "egg", "dal", "ice", "pie", "bun", "jam", "dip");
 
     private static final String VERDICT_SYSTEM_PROMPT = """
             You are the presiding Judge inside ImpulseCourt having a live, real-time spoken conversation with the user.
@@ -644,7 +672,10 @@ public class CourtroomService {
         PrismResult precomputedPrism = null;
 
         int previouslyRecordedSavings = courtCase.getSavedAmountInr() == null ? 0 : courtCase.getSavedAmountInr();
-        boolean alreadyCravingLocked = "CRAVING_LOCK".equals(courtCase.getVerdictCode());
+        boolean isTrimFollowupOnTrimLock = "TRIM_EXCEEDS_CAP".equals(courtCase.getVerdictSubType())
+                && "TRIM_PLEA".equals(excuseType);
+        boolean alreadyCravingLocked = "CRAVING_LOCK".equals(courtCase.getVerdictCode())
+                && !isTrimFollowupOnTrimLock;
 
         if (alreadyCravingLocked && !(explicitCheatPass && guardrail.getWeeklyCheatPassesRemaining() > 0)) {
             perjuryDetected = Boolean.TRUE.equals(courtCase.getPerjuryDetected());
@@ -771,27 +802,42 @@ public class CourtroomService {
                 );
             }
         } else if ("TRIM_PLEA".equals(excuseType)) {
-            List<CartItem> removed = indulgenceItems;
-            List<CartItem> kept = essentialItems;
-            if (removed.isEmpty() && ctx.items().size() > 1) {
-                CartItem lastItem = ctx.items().get(ctx.items().size() - 1);
-                removed = List.of(lastItem);
-                kept = ctx.items().subList(0, ctx.items().size() - 1);
-            }
-            if (!removed.isEmpty()) {
-                int removedTotal = removed.stream().mapToInt(CartItem::priceInr).sum();
-                int trimmedTotal = Math.max(0, ctx.cartTotalInr() - removedTotal);
-                trimmedCart = new TrimmedCartSummary(kept, removed, ctx.cartTotalInr(), trimmedTotal, removedTotal);
+            trimmedCart = computeTrimmedCart(transcript, ctx.items(), ctx.cartTotalInr());
+            if (trimmedCart != null) {
+                List<CartItem> kept = trimmedCart.keptItems();
+                List<CartItem> removed = trimmedCart.removedItems();
+                int removedTotal = trimmedCart.savedInr();
+                int trimmedTotal = trimmedCart.trimmedTotalInr();
+                String removedDesc = removed.stream()
+                        .map(item -> item.quantity() > 1 ? item.name() + " (×" + item.quantity() + ")" : item.name())
+                        .collect(Collectors.joining(", "));
                 boolean allKeptClean = !kept.isEmpty() && kept.stream().allMatch(item -> {
                     String tag = item.tag() == null ? "" : item.tag().toLowerCase(Locale.ROOT);
                     return HEALTHY_TAGS.contains(tag) && !isUnhealthyFoodName(item.name());
                 });
 
+                // Persist trimmed cart & reduced total so follow-up turns operate on the updated cart
+                InterceptCaseContext updatedTrimmedCtx = new InterceptCaseContext(
+                        ctx.presetId(),
+                        ctx.appName(),
+                        ctx.merchantName(),
+                        ctx.checkoutTimeLabel(),
+                        trimmedTotal,
+                        ctx.healthierLocalAlternativeInr(),
+                        ctx.suggestedAlternativeLabel(),
+                        ctx.cheatPassEligible(),
+                        kept,
+                        ctx.fitbit(),
+                        ctx.crossAppEvidence()
+                );
+                courtCase.setCaseContextJson(serializeCaseContext(updatedTrimmedCtx));
+                courtCase.setCartTotalInr(trimmedTotal);
+
                 if (trimmedTotal <= SURVIVAL_MEAL_CAP_INR || allKeptClean) {
                     verdictCode = "PLEA_DEAL_TRIM";
                     verdictSubType = "PLEA_DEAL_TRIMMED";
                     verdictTitle = "Plea Deal Accepted — Junk/Dessert Trimmed (Saved ₹" + removedTotal + ")";
-                    verdictSummary = "Removed " + removed.stream().map(CartItem::name).collect(Collectors.joining(", "))
+                    verdictSummary = "Removed " + removedDesc
                             + ". Trimmed cart drops from ₹" + ctx.cartTotalInr() + " to ₹" + trimmedTotal
                             + " and unlocks essentials for 90s!";
                     checkoutUnlocked = true;
@@ -805,16 +851,17 @@ public class CourtroomService {
                             "Survival Cap & 1/Week Golden Cheat Pass",
                             "PLEA_ACCEPTED",
                             "SAVED ₹" + removedTotal,
-                            "Plea bargain accepted: trimmed indulgence/padding add-ons to reduce cart to ₹" + trimmedTotal + " without spending Weekly Cheat Pass.",
-                            List.of("Trimmed: -₹" + removedTotal, "Cheat Passes Left: " + guardrail.getWeeklyCheatPassesRemaining() + "/" + guardrail.getWeeklyCheatPassLimit())
+                            "Plea bargain accepted: trimmed " + removedDesc + " (-₹" + removedTotal + ") to reduce cart to ₹" + trimmedTotal + " without spending Weekly Cheat Pass.",
+                            List.of("Trimmed: -₹" + removedTotal, "New Total: ₹" + trimmedTotal, "Cheat Passes Left: " + guardrail.getWeeklyCheatPassesRemaining() + "/" + guardrail.getWeeklyCheatPassLimit())
                     );
                 } else {
                     verdictCode = "CRAVING_LOCK";
                     verdictSubType = "TRIM_EXCEEDS_CAP";
                     verdictTitle = "Trimmed Cart (₹" + trimmedTotal + ") Still Exceeds ₹240 Survival Cap";
-                    verdictSummary = "Dropping " + removed.stream().map(CartItem::name).collect(Collectors.joining(", "))
-                            + " trims ₹" + removedTotal + ", but the remaining ₹" + trimmedTotal
-                            + " cart still exceeds the ₹240 survival cap and is not an essential/healthy meal. Drop the cart, swap to a healthy meal, or use your Weekly Cheat Pass.";
+                    verdictSummary = "Dropping " + removedDesc
+                            + " trims ₹" + removedTotal + " (₹" + ctx.cartTotalInr() + " → ₹" + trimmedTotal
+                            + "), but the remaining ₹" + trimmedTotal
+                            + " cart still exceeds the ₹240 survival cap. Trim further, swap to a healthy meal, or use your Weekly Cheat Pass.";
                     cooldownMinutes = COOLDOWN_MINUTES;
                     finalImpulsePercent = 82;
                     savedAmountInr = ctx.cartTotalInr();
@@ -825,8 +872,8 @@ public class CourtroomService {
                             "Survival Cap & 1/Week Golden Cheat Pass",
                             "BLOCKED",
                             "STILL > ₹240 CAP",
-                            "Trimmed cart ₹" + trimmedTotal + " still exceeds the ₹240 survival meal cap and kept items are not clean/essential.",
-                            List.of("Trimmed Total: ₹" + trimmedTotal + " > ₹240", "Use Cheat Pass or Healthy Swap")
+                            "Trimmed " + removedDesc + " (-₹" + removedTotal + "), but remaining cart ₹" + trimmedTotal + " still exceeds the ₹240 survival meal cap.",
+                            List.of("Original → Trimmed: ₹" + ctx.cartTotalInr() + " → ₹" + trimmedTotal, "Saved: ₹" + removedTotal)
                     );
                 }
             } else if (!exceedsSurvivalCap) {
@@ -1149,15 +1196,31 @@ public class CourtroomService {
                         .collect(Collectors.joining(" ; "));
 
         List<Map<String, String>> priorTurns = buildConversationHistory(courtCase, ctx);
+        String exactCartContextLine;
+        if (trimmedCart != null) {
+            exactCartContextLine = ctx.appName() + " from " + ctx.merchantName()
+                    + " — Original Total ₹" + trimmedCart.originalTotalInr()
+                    + " → Trimmed Total ₹" + trimmedCart.trimmedTotalInr()
+                    + " (Saved ₹" + trimmedCart.savedInr() + ")"
+                    + " | Kept: [" + trimmedCart.keptItems().stream()
+                            .map(i -> i.name() + " x" + i.quantity() + " ₹" + i.priceInr())
+                            .collect(Collectors.joining(", ")) + "]"
+                    + " | Removed: [" + trimmedCart.removedItems().stream()
+                            .map(i -> i.name() + " x" + i.quantity() + " ₹" + i.priceInr())
+                            .collect(Collectors.joining(", ")) + "]";
+        } else {
+            exactCartContextLine = ctx.appName() + " from " + ctx.merchantName()
+                    + " — Total ₹" + ctx.cartTotalInr() + " ("
+                    + ctx.items().stream().map(i -> i.name() + " x" + i.quantity() + " ₹" + i.priceInr()).collect(Collectors.joining(", ")) + ")";
+        }
         String userPrompt = "Active Persona: " + CourtService.describePersona(persona) + "\n"
                 + "Target Output Language: " + CourtService.describeLanguage(effectiveLanguageCode) + "\n"
                 + "User JUST said (" + defenseSource + "): \"" + transcript + "\"\n"
                 + "Courtroom Ruling To Communicate: " + verdictCode + " (" + verdictSubType + ") — " + verdictTitle + "\n"
-                + "Checkout Unlocked Now: " + checkoutUnlocked + "\n"
+                + "Checkout Unlocked Now: " + checkoutUnlocked + (checkoutUnlocked ? " (" + unlockSeconds + " seconds)" : "") + "\n"
                 + "Perjury Detected: " + perjuryDetected + (perjuryHeadline != null ? " (" + perjuryHeadline + ")" : "") + "\n"
                 + "Weekly Cheat Passes Left: " + guardrail.getWeeklyCheatPassesRemaining() + "/" + guardrail.getWeeklyCheatPassLimit() + "\n"
-                + "EXACT Cart Context: " + ctx.appName() + " from " + ctx.merchantName() + " — Total ₹" + ctx.cartTotalInr() + " ("
-                + ctx.items().stream().map(i -> i.name() + " ₹" + i.priceInr()).collect(Collectors.joining(", ")) + ")\n"
+                + "EXACT Cart Context: " + exactCartContextLine + "\n"
                 + "EXACT Fitbit Context: Stress=" + ctx.fitbit().hrvStressScore() + "/100"
                 + ", Steps=" + ctx.fitbit().stepsToday() + "/" + dailyStepGoal + ", Sleep=" + ctx.fitbit().sleepHours() + "h\n"
                 + "EXACT Cross-App Receipts (cite ONLY these, NEVER invent any other app/amount/time): " + exactReceiptsText + "\n"
@@ -1165,7 +1228,7 @@ public class CourtroomService {
 
         String fallbackVerdictLine = buildPersonaFallbackVerdict(
                 persona, effectiveLanguageCode, verdictSubType, transcript, ctx, indulgenceItems, recentGroceries48h, sameDayMeals,
-                replayCountThisWeek, savedAmountInr, potentialWalkoutSavingsInr, guardrail
+                replayCountThisWeek, savedAmountInr, potentialWalkoutSavingsInr, guardrail, trimmedCart
         );
 
         ChatResult judgeDialogue = sarvamAiClient.generateJudgeDialogue(
@@ -1471,7 +1534,8 @@ public class CourtroomService {
             return "CHEAT_PASS";
         }
         String text = transcript == null ? "" : transcript.toLowerCase(Locale.ROOT);
-        if (containsAny(text, "cheat pass", "party pass", "golden pass", "use pass", "burn pass", "चीट पास")) {
+        if (containsAny(text, "cheat pass", "party pass", "golden pass", "use pass", "burn pass", "चीट पास",
+                "ચીટ પાસ", "சீட் பாஸ்", "ಚೀಟ್ ಪಾಸ್", "చీట్ పాస్", "চিট পাস", "ਚੀਟ ਪਾਸ", "ചീറ്റ് പാസ്", "ଚିଟ୍ ପାସ୍")) {
             return "CHEAT_PASS";
         }
         boolean hasSocialNegation = containsAny(text,
@@ -1481,17 +1545,49 @@ public class CourtroomService {
         if (!hasSocialNegation && containsAny(textWithoutPartyPack,
                 "party", "friends", "friend", "dost", "guest", "guests", "mehman", "celebrat", "birthday",
                 "family", "house party", "watch party",
-                "पार्टी", "मित्रांसोबत", "मित्र", "दोस्त", "मेहमान", "पाहुणे", "परिवार", "वाढदिवस", "बर्थडे", "सेलिब्रेशन")) {
+                "पार्टी", "मित्रांसोबत", "मित्र", "दोस्त", "मेहमान", "पाहुणे", "परिवार", "वाढदिवस", "बर्थडे", "सेलिब्रेशन",
+                "પાર્ટી", "મિત્ર", "મહેમાન", "જન્મદિવસ",
+                "பார்ட்டி", "நண்பர்", "நண்பர்கள்", "விருந்தினர்", "பிறந்தநாள்",
+                "ಪಾರ್ಟಿ", "ಸ್ನೇಹಿತ", "ಗೆಳೆಯ", "ಅತಿಥಿ", "ಹುಟ್ಟುಹಬ್ಬ",
+                "పార్టీ", "స్నేహితు", "మిత్ర", "అతిథి", "పుట్టినరోజు",
+                "পার্টি", "বন্ধু", "অতিথি", "জন্মদিন",
+                "ਪਾਰਟੀ", "ਦੋਸਤ", "ਮਹਿਮਾਨ", "ਜਨਮਦਿਨ",
+                "പാർട്ടി", "സുഹൃത്ത്", "അതിഥി", "ജന്മദിനം",
+                "ପାର୍ଟି", "ବନ୍ଧୁ", "ଅତିଥି", "ଜନ୍ମଦିନ")) {
             return "CHEAT_PASS";
         }
-        if (containsAny(text, "trim", "hata", "remove", "drop dessert", "drop junk", "under 240",
-                "keep essential", "sirf milk", "only milk", "plea deal", "only essential", "junk hata", "dessert hata",
-                "ट्रिम", "हटा", "काढ", "काढा", "काढून", "हटाउ", "डेझर्ट", "डेजर्ट", "जंक", "फक्त दूध", "सिर्फ दूध")) {
+        if (containsAny(text, "trim", "hata", "remove", "delete", "reduce", "lower", "decrease",
+                "cut down", "cut 1", "cut 2", "cut 3", "skip dessert", "skip snack",
+                "drop dessert", "drop junk", "drop 1", "drop 2", "drop 3", "drop item", "drop product",
+                "drop pizza", "drop cake", "drop coffee", "drop fries", "drop burger", "drop chips",
+                "drop ice cream", "drop red bull", "drop few", "drop some",
+                "fewer", "less item", "less product", "under 240",
+                "keep essential", "keep only", "keep just", "only 1", "only 2", "only 3",
+                "just 1", "just 2", "make it 1", "make it 2", "sirf 1", "sirf 2", "sirf ek",
+                "ek hi", "kam kar", "ghata", "aadha", "half",
+                "sirf milk", "only milk", "plea deal", "only essential", "junk hata", "dessert hata",
+                "ट्रिम", "हटा", "काढ", "काढा", "काढून", "हटाउ", "डेझर्ट", "डेजर्ट", "जंक", "फक्त दूध", "सिर्फ दूध", "कमी",
+                "કાઢી", "હટાવો", "ડેઝર્ટ", "જંક", "ઓછું",
+                "நீக்கு", "நீக்கி", "டெசர்ட்", "ஜங்க்", "குறை",
+                "ತೆಗೆದು", "ಡೆಸರ್ಟ್", "ಜಂಕ್", "ಕಡಿಮೆ",
+                "తీసేయి", "తొలగించు", "డెజర్ట్", "జంక్", "తగ్గించు",
+                "বাদ", "ডেজার্ট", "জাঙ্ক", "কমাও",
+                "ਹਟਾਓ", "ਕੱਢ", "ਡੇਜ਼ਰਟ", "ਜੰਕ", "ਘਟਾ",
+                "ഒഴിവാക്കൂ", "ഡെസേർട്ട്", "ജങ്ക്", "കുറയ്ക്കൂ",
+                "ହଟାଇ", "କାଢ଼ି", "ଡେଜର୍ଟ", "ଜଙ୍କ", "କମାଅ")) {
             return "TRIM_PLEA";
         }
         if (containsAny(text, "coupon", "discount", "offer",
                 "flash sale", "free delivery", "deal mil", "cashback",
-                "कूपन", "डिस्काउंट", "ऑफर", "सूट", "फ्री डिलीवरी", "कैशबैक", "कॅशबॅक", "सेल")
+                "कूपन", "डिस्काउंट", "ऑफर", "सूट", "फ्री डिलीवरी", "कैशबैक", "कॅशबॅक", "सेल",
+                "કૂપન", "ડિસ્કાઉન્ટ", "ઓફર", "કેશબેક",
+                "கூப்பன்", "தள்ளுபடி", "ஆஃபர்", "கேஷ்பேக்",
+                "ಕೂಪನ್", "ರಿಯಾಯಿತಿ", "ಆಫರ್", "ಕ್ಯಾಶ್‌ಬ್ಯಾಕ್",
+                "కూపన్", "డిస్కౌంట్", "ఆఫర్", "క్యాష్‌బ్యాక్",
+                "কুপন", "ছাড়", "অফার", "ক্যাশব্যাক",
+                "ਕੂਪਨ", "ਡਿਸਕਾਊਂਟ", "ਆਫਰ", "ਕੈਸ਼ਬੈਕ",
+                "കൂപ്പൺ", "ഡിസ്കൗണ്ട്", "ഓഫർ", "ക്യാഷ്ബാക്ക്",
+                "କୁପନ", "ରିହାତି", "ଅଫର", "କ୍ୟାସବ୍ୟାକ")
                 || DISCOUNT_OFF_PATTERN.matcher(text).find()) {
             return "COUPON_FOMO";
         }
@@ -1502,17 +1598,34 @@ public class CourtroomService {
                 "rikama", "rikaama", "ghari", "sadha", "saadha", "jevan",
                 "फ्रिज", "खाली", "ख़ाली", "रिकामा", "रिकामं", "रिकामे", "घरी", "साधा", "साधं",
                 "जेवण", "थाली", "थाळी", "दाल", "डाळ", "रोटी", "पोळी", "सिंपल", "साधारण",
-                "किछु नहि", "किछु नै", "कुछ नहीं")) {
+                "किछु नहि", "किछु नै", "कुछ नहीं",
+                "ફ્રિજ", "ખાલી", "ઘરમાં", "સાદું", "જમવાનું", "દાળ", "રોટલી",
+                "ஃபிரிட்ஜ்", "காலி", "வீட்டில்", "சாதாரண", "சாப்பாடு", "உணவு",
+                "ಫ್ರಿಡ್ಜ್", "ಖಾಲಿ", "ಮನೆಯಲ್ಲಿ", "ಸರಳ", "ಊಟ",
+                "ఫ్రిజ్", "ఖాళీ", "ఇంట్లో", "సింపుల్", "భోజనం", "సాధారణ",
+                "ফ্রিজ", "খালি", "বাড়িতে", "সাধারণ", "খাবার",
+                "ਫਰਿੱਜ", "ਖਾਲੀ", "ਘਰ ਵਿੱਚ", "ਸਾਦਾ", "ਖਾਣਾ", "ਦਾਲ", "ਰੋਟੀ",
+                "ഫ്രിഡ്ജ്", "കാലി", "വീട്ടിൽ", "സാധാരണ", "ഭക്ഷണം",
+                "ଫ୍ରିଜ୍", "ଫ୍ରିଜ", "ଖାଲି", "ଘରେ", "ସାଧା", "ଖାଦ୍ୟ")) {
             return "EMPTY_FRIDGE";
         }
         if (!isWalkRefusal(text) && containsAny(text, "walked", "walk done", "walk complete", "completed walk", "finished walk",
-                "200 steps", "200 step", "chal ke", "tahal", "चालून आलो", "टहल")) {
+                "200 steps", "200 step", "chal ke", "tahal", "चालून आलो", "टहल",
+                "ચાલી લીધું", "நடந்து முடித்தேன்", "ನಡೆದು ಮುಗಿಸಿದೆ", "నడిచాను", "হেঁটে নিয়েছি", "ਤੁਰ ਲਿਆ", "നടന്നു കഴിഞ്ഞു", "ଚାଲି ସାରିଲି")) {
             return "WALKOUT_COMPLETED";
         }
         if (containsAny(text, "stress", "office", "deadline", "thak", "tired", "burnout",
                 "meeting", "headache", "anxiety", "anxious", "tension", "exhausted", "rough day", "work",
                 "स्ट्रेस", "तणाव", "तनाव", "ऑफिस", "ऑफीस", "डेडलाइन", "थक", "थकलो", "थकले",
-                "थकान", "डोकेदुखी", "सिरदर्द", "मीटिंग", "टेंशन", "टेन्शन")) {
+                "थकान", "डोकेदुखी", "सिरदर्द", "मीटिंग", "टेंशन", "टेन्शन",
+                "તણાવ", "ઓફિસ", "થાક", "માથાનો દુખાવો",
+                "மன அழுத்தம்", "அலுவலகம்", "சோர்வு", "தலைவலி",
+                "ಒತ್ತಡ", "ಆಫೀಸ್", "ಆಯಾಸ", "ತಲೆನೋವು",
+                "ఒత్తిడి", "ఆఫీస్", "అలసట", "తలనొప్పి",
+                "চাপ", "অফিস", "ক্লান্ত", "মাথাব্যথা",
+                "ਤਣਾਅ", "ਦਫ਼ਤਰ", "ਥੱਕ", "ਸਿਰਦਰਦ",
+                "സമ്മർദ്ദം", "ഓഫീസ്", "ക്ഷീണം", "തലവേദന",
+                "ଚାପ", "ଅଫିସ", "ଥକି", "ମୁଣ୍ଡବିନ୍ଧା")) {
             return "WORK_STRESS";
         }
         return "GENERAL_EXCUSE";
@@ -1546,7 +1659,10 @@ public class CourtroomService {
         return containsAny(text,
                 "walk", "steps", "step", "done", "complete", "completed", "finish", "finished",
                 "ho gaya", "kar liya", "poora", "pura", "chal", "tahal",
-                "चालून", "झालं", "पूर्ण", "टहल", "हो गया", "कर लिया", "पूरा");
+                "चालून", "झालं", "पूर्ण", "टहल", "हो गया", "कर लिया", "पूरा",
+                "ચાલી", "પૂરું", "நடந்து", "முடிந்தது", "ನಡೆದು", "ಮುಗಿಸಿದೆ",
+                "నడిచాను", "పూర్తయింది", "হেঁটে", "সম্পূর্ণ", "ਤੁਰ", "ਪੂਰਾ",
+                "നടന്നു", "പൂർത്തിയായി", "ଚାଲି", "ସମ୍ପୂର୍ଣ୍ଣ");
     }
 
     private InterceptCaseContext buildPostWalkContext(InterceptCaseContext ctx, int completedSteps, int droppedStress) {
@@ -1665,6 +1781,246 @@ public class CourtroomService {
         return false;
     }
 
+    static TrimmedCartSummary computeTrimmedCart(String transcript, List<CartItem> items, int cartTotalInr) {
+        if (items == null || items.isEmpty()) {
+            return null;
+        }
+        String text = transcript == null ? "" : transcript.toLowerCase(Locale.ROOT);
+        Integer targetQty = parseCountFromMatcher(TARGET_QTY_PATTERN.matcher(text));
+        Integer removeCount = parseCountFromMatcher(REMOVE_COUNT_PREFIX_PATTERN.matcher(text));
+        if (removeCount == null) {
+            removeCount = parseCountFromMatcher(REMOVE_COUNT_SUFFIX_PATTERN.matcher(text));
+        }
+        boolean wantHalf = containsAny(text, "half", "aadha", "adha");
+
+        List<Integer> matchedIndices = new ArrayList<>();
+        for (int i = 0; i < items.size(); i++) {
+            if (matchesNamedItem(text, items.get(i).name())) {
+                matchedIndices.add(i);
+            }
+        }
+
+        List<CartItem> kept = new ArrayList<>();
+        List<CartItem> removed = new ArrayList<>();
+
+        // Strategy A: Explicit item name(s) matched in user statement
+        if (!matchedIndices.isEmpty()) {
+            Set<Integer> matchedSet = new HashSet<>(matchedIndices);
+            int totalUnitsKept = 0;
+            for (int i = 0; i < items.size(); i++) {
+                if (!matchedSet.contains(i)) {
+                    totalUnitsKept += items.get(i).quantity();
+                }
+            }
+            for (int i = 0; i < items.size(); i++) {
+                CartItem item = items.get(i);
+                if (!matchedSet.contains(i)) {
+                    kept.add(item);
+                    continue;
+                }
+                int qty = Math.max(1, item.quantity());
+                if (targetQty != null && targetQty >= 1 && qty > targetQty) {
+                    addSplitItem(item, targetQty, kept, removed);
+                    totalUnitsKept += targetQty;
+                } else if (removeCount != null && qty > 1 && removeCount >= 1 && removeCount < qty) {
+                    int newQty = qty - removeCount;
+                    addSplitItem(item, newQty, kept, removed);
+                    totalUnitsKept += newQty;
+                } else if (wantHalf && qty > 1) {
+                    int newQty = Math.max(1, qty / 2);
+                    addSplitItem(item, newQty, kept, removed);
+                    totalUnitsKept += newQty;
+                } else if (totalUnitsKept >= 1) {
+                    removed.add(item);
+                } else if (qty > 1) {
+                    addSplitItem(item, 1, kept, removed);
+                    totalUnitsKept += 1;
+                } else {
+                    kept.add(item);
+                    totalUnitsKept += qty;
+                }
+            }
+        }
+        // Strategy B: No specific item named, but numeric count or "half" requested
+        else if (targetQty != null && targetQty >= 1) {
+            boolean reducedAnyQty = false;
+            for (CartItem item : items) {
+                if (item.quantity() > targetQty) {
+                    addSplitItem(item, targetQty, kept, removed);
+                    reducedAnyQty = true;
+                } else {
+                    kept.add(item);
+                }
+            }
+            if (!reducedAnyQty) {
+                kept.clear();
+                removed.clear();
+                if (items.size() > targetQty) {
+                    List<Integer> priority = new ArrayList<>();
+                    for (int i = 0; i < items.size(); i++) {
+                        if (!isIndulgenceOrPadding(items.get(i))) priority.add(i);
+                    }
+                    for (int i = 0; i < items.size(); i++) {
+                        if (isIndulgenceOrPadding(items.get(i))) priority.add(i);
+                    }
+                    Set<Integer> keepIdx = new HashSet<>(priority.subList(0, targetQty));
+                    for (int i = 0; i < items.size(); i++) {
+                        if (keepIdx.contains(i)) {
+                            kept.add(items.get(i));
+                        } else {
+                            removed.add(items.get(i));
+                        }
+                    }
+                } else {
+                    kept.addAll(items);
+                }
+            }
+        } else if (wantHalf) {
+            boolean halvedAnyQty = false;
+            for (CartItem item : items) {
+                if (item.quantity() > 1) {
+                    addSplitItem(item, Math.max(1, item.quantity() / 2), kept, removed);
+                    halvedAnyQty = true;
+                } else {
+                    kept.add(item);
+                }
+            }
+            if (!halvedAnyQty && items.size() > 1) {
+                kept.clear();
+                removed.clear();
+                int toRemove = Math.max(1, items.size() / 2);
+                List<Integer> dropOrder = new ArrayList<>();
+                for (int i = items.size() - 1; i >= 0; i--) {
+                    if (isIndulgenceOrPadding(items.get(i))) dropOrder.add(i);
+                }
+                for (int i = items.size() - 1; i >= 0; i--) {
+                    if (!isIndulgenceOrPadding(items.get(i))) dropOrder.add(i);
+                }
+                Set<Integer> removeIdx = new HashSet<>(dropOrder.subList(0, Math.min(toRemove, items.size() - 1)));
+                for (int i = 0; i < items.size(); i++) {
+                    if (removeIdx.contains(i)) removed.add(items.get(i));
+                    else kept.add(items.get(i));
+                }
+            }
+        } else if (removeCount != null && removeCount >= 1) {
+            int remainingToRemove = removeCount;
+            List<CartItem> working = new ArrayList<>(items);
+            int totalUnits = working.stream().mapToInt(it -> Math.max(1, it.quantity())).sum();
+            int[] newQtys = new int[working.size()];
+            for (int i = 0; i < working.size(); i++) {
+                newQtys[i] = Math.max(1, working.get(i).quantity());
+            }
+            List<Integer> dropOrder = new ArrayList<>();
+            for (int i = working.size() - 1; i >= 0; i--) {
+                if (isIndulgenceOrPadding(working.get(i))) dropOrder.add(i);
+            }
+            for (int i = working.size() - 1; i >= 0; i--) {
+                if (!isIndulgenceOrPadding(working.get(i))) dropOrder.add(i);
+            }
+            for (int idx : dropOrder) {
+                if (remainingToRemove <= 0 || totalUnits <= 1) break;
+                int canTakeFromItem = Math.min(newQtys[idx], Math.min(remainingToRemove, totalUnits - 1));
+                newQtys[idx] -= canTakeFromItem;
+                remainingToRemove -= canTakeFromItem;
+                totalUnits -= canTakeFromItem;
+            }
+            for (int i = 0; i < working.size(); i++) {
+                CartItem item = working.get(i);
+                int origQty = Math.max(1, item.quantity());
+                if (newQtys[i] == 0) {
+                    removed.add(item);
+                } else if (newQtys[i] < origQty) {
+                    addSplitItem(item, newQtys[i], kept, removed);
+                } else {
+                    kept.add(item);
+                }
+            }
+        }
+        // Strategy C: Generic trim plea ("trim few products from cart", "drop dessert and trim junk")
+        else {
+            List<CartItem> indulgences = items.stream().filter(CourtroomService::isIndulgenceOrPadding).toList();
+            List<CartItem> essentials = items.stream().filter(item -> !isIndulgenceOrPadding(item)).toList();
+            if (!indulgences.isEmpty() && !essentials.isEmpty()) {
+                kept.addAll(essentials);
+                removed.addAll(indulgences);
+            } else if (!indulgences.isEmpty()) {
+                if (items.size() > 1) {
+                    kept.add(items.get(0));
+                    removed.addAll(items.subList(1, items.size()));
+                } else if (items.get(0).quantity() > 1) {
+                    addSplitItem(items.get(0), 1, kept, removed);
+                }
+            } else {
+                if (items.size() > 1) {
+                    kept.addAll(items.subList(0, items.size() - 1));
+                    removed.add(items.get(items.size() - 1));
+                } else if (items.get(0).quantity() > 1) {
+                    addSplitItem(items.get(0), 1, kept, removed);
+                }
+            }
+        }
+
+        if (removed.isEmpty() || kept.isEmpty()) {
+            return null;
+        }
+        int removedTotal = removed.stream().mapToInt(CartItem::priceInr).sum();
+        int trimmedTotal = Math.max(0, cartTotalInr - removedTotal);
+        return new TrimmedCartSummary(kept, removed, cartTotalInr, trimmedTotal, removedTotal);
+    }
+
+    private static void addSplitItem(CartItem item, int newQty, List<CartItem> kept, List<CartItem> removed) {
+        int oldQty = Math.max(1, item.quantity());
+        int safeNewQty = Math.max(1, Math.min(oldQty - 1, newQty));
+        int keptPrice = (int) Math.round((double) item.priceInr() * safeNewQty / oldQty);
+        int removedPrice = Math.max(0, item.priceInr() - keptPrice);
+        kept.add(new CartItem(item.name(), safeNewQty, keptPrice, item.tag()));
+        removed.add(new CartItem(item.name(), oldQty - safeNewQty, removedPrice, item.tag()));
+    }
+
+    private static Integer parseCountFromMatcher(Matcher matcher) {
+        if (!matcher.find()) {
+            return null;
+        }
+        String raw = matcher.group(1).toLowerCase(Locale.ROOT);
+        int parsed = switch (raw) {
+            case "one", "ek" -> 1;
+            case "two", "do" -> 2;
+            case "three", "teen" -> 3;
+            case "four", "char" -> 4;
+            case "five", "paanch" -> 5;
+            default -> {
+                try {
+                    yield Integer.parseInt(raw);
+                } catch (NumberFormatException ex) {
+                    yield -1;
+                }
+            }
+        };
+        return (parsed >= 1 && parsed <= 20) ? parsed : null;
+    }
+
+    private static boolean matchesNamedItem(String lowerTranscript, String itemName) {
+        if (itemName == null || itemName.isBlank()) {
+            return false;
+        }
+        String[] tokens = itemName.toLowerCase(Locale.ROOT).split("[^a-z0-9]+");
+        for (String token : tokens) {
+            if (token.isEmpty() || GENERIC_ITEM_TOKENS.contains(token)) {
+                continue;
+            }
+            if (token.length() < 4 && !SHORT_FOOD_TOKENS.contains(token)) {
+                continue;
+            }
+            String singular = (token.length() > 4 && token.endsWith("s"))
+                    ? token.substring(0, token.length() - 1)
+                    : token;
+            if (lowerTranscript.contains(token) || lowerTranscript.contains(singular)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static String buildVerdictSystemPrompt(String languageCode) {
         return VERDICT_SYSTEM_PROMPT + "\nLANGUAGE REQUIREMENT:\n" + CourtService.buildLanguageStyleDirective(languageCode);
     }
@@ -1683,6 +2039,27 @@ public class CourtroomService {
             int potentialWalkoutSavingsInr,
             UserGuardrailState guardrail
     ) {
+        return buildPersonaFallbackVerdict(
+                persona, languageCode, verdictSubType, userTranscript, ctx, indulgenceItems, recentGroceries48h,
+                sameDayMeals, replayCountThisWeek, savedAmountInr, potentialWalkoutSavingsInr, guardrail, null
+        );
+    }
+
+    private static String buildPersonaFallbackVerdict(
+            String persona,
+            String languageCode,
+            String verdictSubType,
+            String userTranscript,
+            InterceptCaseContext ctx,
+            List<CartItem> indulgenceItems,
+            List<CrossAppEvidence> recentGroceries48h,
+            List<CrossAppEvidence> sameDayMeals,
+            int replayCountThisWeek,
+            int savedAmountInr,
+            int potentialWalkoutSavingsInr,
+            UserGuardrailState guardrail,
+            TrimmedCartSummary trimmedCart
+    ) {
         String heardQuote = (userTranscript == null || userTranscript.isBlank())
                 ? ""
                 : "\"" + (userTranscript.length() > 64 ? userTranscript.substring(0, 64) + "..." : userTranscript) + "\" — ";
@@ -1698,6 +2075,206 @@ public class CourtroomService {
         String stepsPhraseEn = remainingSteps > 0 ? remainingSteps + " remaining Fitbit steps" : "your Fitbit daily step goal";
         String stepsPhraseMr = remainingSteps > 0 ? remainingSteps + " उरलेली पावलं" : "Fitbit दैनंदिन टप्पा";
         String stepsPhraseMai = remainingSteps > 0 ? remainingSteps + " बाकी कदम" : "Fitbit दैनिक लक्ष्य";
+        String stepsPhraseGu = remainingSteps > 0 ? remainingSteps + " બાકી પગલાં" : "Fitbit દૈનિક લક્ષ્ય";
+        String stepsPhraseTa = remainingSteps > 0 ? remainingSteps + " மீதமுள்ள அடிகள்" : "Fitbit தினசரி இலக்கு";
+        String stepsPhraseKn = remainingSteps > 0 ? remainingSteps + " ಬಾಕಿ ಹೆಜ್ಜೆಗಳು" : "Fitbit ದೈನಂದಿನ ಗುರಿ";
+        String stepsPhraseTe = remainingSteps > 0 ? remainingSteps + " మిగిలిన అడుగులు" : "Fitbit రోజువారీ లక్ష్యం";
+        String stepsPhraseBn = remainingSteps > 0 ? remainingSteps + " বাকি পদক্ষেপ" : "Fitbit দৈনিক লক্ষ্য";
+        String stepsPhrasePa = remainingSteps > 0 ? remainingSteps + " ਬਾਕੀ ਕਦਮ" : "Fitbit ਰੋਜ਼ਾਨਾ ਟੀਚਾ";
+        String stepsPhraseMl = remainingSteps > 0 ? remainingSteps + " ബാക്കി ചുവടുകൾ" : "Fitbit ദൈനംദിന ലക്ഷ്യം";
+        String stepsPhraseOd = remainingSteps > 0 ? remainingSteps + " ବାକି ପାଦ" : "Fitbit ଦୈନିକ ଲକ୍ଷ୍ୟ";
+
+        if ("gu-IN".equals(languageCode)) {
+            return switch (verdictSubType) {
+                case "PERJURY_CAUGHT" -> "જૂઠ પકડાયું! સાદા જમવાનું બહાનું અને " + dessertHint
+                        + (groceryHint.isBlank() ? "" : " તથા " + groceryHint + " નો પુરાવો સામે છે")
+                        + ". " + ctx.cartTotalInr() + " રૂપિયાનું cart 45 મિનિટ માટે LOCK કર્યું છે!";
+                case "COUPON_FOMO_LOCK" -> "પકડાઈ ગયા! કૂપનની લાલચમાં " + ctx.cartTotalInr()
+                        + " રૂપિયા ખર્ચવા એ બચત નથી, FOMO જાળ છે. 45 મિનિટ માટે checkout LOCKED!";
+                case "STRESS_CAP_EXCEEDED" -> "તમે " + dailyGoal + " પગલાંનું Fitbit લક્ષ્ય પૂરું કર્યું, પણ " + ctx.cartTotalInr()
+                        + " રૂપિયા ₹" + GENUINE_STRESS_CAP_INR + " મર્યાદાથી વધુ છે. 45 મિનિટ માટે checkout LOCKED!";
+                case "CRAVING_LOCK_ACTIVE" -> "45 મિનિટનો Craving Lock હજુ ચાલુ છે. રાહ જુઓ અથવા Weekly Golden Cheat Pass વાપરો.";
+                case "TRIM_EXCEEDS_CAP", "HIGH_IMPULSE_LOCK" -> ctx.cartTotalInr()
+                        + " રૂપિયાનું cart ઉચ્ચ આવેગ જોખમમાં છે. 45 મિનિટ માટે checkout LOCKED!";
+                case "WALKOUT_RESET" -> "આ ભૂખ નથી, ઓફિસનો તણાવ છે (Fitbit stress " + ctx.fitbit().hrvStressScore()
+                        + "/100). " + stepsPhraseGu + " પૂરા કરો અને " + potentialWalkoutSavingsInr + " રૂપિયા બચાવો!";
+                case "WALKOUT_COMPLETED" -> "શાબાશ! " + dailyGoal + " પગલાંનું Fitbit દૈનિક લક્ષ્ય પૂરું થયું—90 સેકન્ડ માટે checkout UNLOCKED છે!";
+                case "PLEA_DEAL_TRIMMED" -> "Plea deal મંજૂર! વધારાનો જંક કાઢી નાખ્યો—સીધા " + savedAmountInr
+                        + " રૂપિયા બચ્યા અને checkout 90 સેકન્ડ માટે UNLOCKED છે!";
+                case "CHEAT_PASS_REDEEMED" -> "ઠીક છે—આ અઠવાડિયાનો Golden Cheat Pass વપરાઈ ગયો. "
+                        + ctx.cartTotalInr() + " રૂપિયાનો ઓર્ડર કરો, સોમવાર સુધી બીજો પાસ નથી!";
+                case "PASS_DENIED" -> "આ અઠવાડિયાનો Golden Cheat Pass પહેલેથી ખતમ છે. સોમવાર સુધી checkout 45 મિનિટ LOCKED!";
+                default -> "તપાસ સફળ! " + ctx.cartTotalInr() + " રૂપિયાનો સાદો ઓર્ડર 240 રૂપિયાની મર્યાદામાં છે. 90 સેકન્ડ માટે checkout UNLOCKED!";
+            };
+        }
+
+        if ("ta-IN".equals(languageCode)) {
+            return switch (verdictSubType) {
+                case "PERJURY_CAUGHT" -> "பொய் பிடிபட்டது! சாதாரண சாப்பாடு என்று சொல்லி " + dessertHint
+                        + (groceryHint.isBlank() ? "" : " மற்றும் " + groceryHint + " ரசீது உள்ளது")
+                        + ". " + ctx.cartTotalInr() + " ரூபாய் cart 45 நிமிடங்களுக்கு LOCK செய்யப்பட்டது!";
+                case "COUPON_FOMO_LOCK" -> "பிடிபட்டாய்! கூப்பனுக்காக " + ctx.cartTotalInr()
+                        + " ரூபாய் செலவு செய்வது சேமிப்பு அல்ல, FOMO வலை. checkout 45 நிமிடம் LOCKED!";
+                case "STRESS_CAP_EXCEEDED" -> "நீங்கள் " + dailyGoal + " அடி Fitbit இலக்கை முடித்துவிட்டீர்கள், ஆனால் " + ctx.cartTotalInr()
+                        + " ரூபாய் ₹" + GENUINE_STRESS_CAP_INR + " வரம்பை விட அதிகம். checkout 45 நிமிடம் LOCKED!";
+                case "CRAVING_LOCK_ACTIVE" -> "45 நிமிட Craving Lock இன்னும் செயல்பாட்டில் உள்ளது. காத்திருங்கள் அல்லது Weekly Golden Cheat Pass பயன்படுத்துங்கள்.";
+                case "TRIM_EXCEEDS_CAP", "HIGH_IMPULSE_LOCK" -> ctx.cartTotalInr()
+                        + " ரூபாய் cart அதிக தூண்டுதல் ஆபத்தில் உள்ளது. checkout 45 நிமிடம் LOCKED!";
+                case "WALKOUT_RESET" -> "இது பசி அல்ல, அலுவலக மன அழுத்தம் (Fitbit stress " + ctx.fitbit().hrvStressScore()
+                        + "/100). " + stepsPhraseTa + " முடித்து " + potentialWalkoutSavingsInr + " ரூபாய் சேமியுங்கள்!";
+                case "WALKOUT_COMPLETED" -> "சபாஷ்! " + dailyGoal + " அடி Fitbit தினசரி இலக்கு முடிந்தது—90 வினாடிகளுக்கு checkout UNLOCKED!";
+                case "PLEA_DEAL_TRIMMED" -> "Plea deal ஏற்கப்பட்டது! தேவையற்ற ஜங்க் நீக்கப்பட்டது—" + savedAmountInr
+                        + " ரூபாய் சேமிப்பு, 90 வினாடிகளுக்கு checkout UNLOCKED!";
+                case "CHEAT_PASS_REDEEMED" -> "சரி—இந்த வாரத்தின் Golden Cheat Pass பயன்படுத்தப்பட்டது. "
+                        + ctx.cartTotalInr() + " ரூபாய் ஆர்டர் செய்யுங்கள், திங்கள் வரை வேறு பாஸ் இல்லை!";
+                case "PASS_DENIED" -> "இந்த வாரத்தின் Golden Cheat Pass ஏற்கனவே முடிந்துவிட்டது. checkout 45 நிமிடம் LOCKED!";
+                default -> "சரிபார்ப்பு வெற்றி! " + ctx.cartTotalInr() + " ரூபாய் சாதாரண உணவு வரம்பிற்குள் உள்ளது. 90 வினாடிகளுக்கு checkout UNLOCKED!";
+            };
+        }
+
+        if ("kn-IN".equals(languageCode)) {
+            return switch (verdictSubType) {
+                case "PERJURY_CAUGHT" -> "ಸುಳ್ಳು ಪತ್ತೆಯಾಗಿದೆ! ಸರಳ ಊಟದ ನೆಪ ಹೇಳಿ " + dessertHint
+                        + (groceryHint.isBlank() ? "" : " ಮತ್ತು " + groceryHint + " ರಸೀದಿ ಇದೆ")
+                        + ". " + ctx.cartTotalInr() + " ರೂಪಾಯಿ cart 45 ನಿಮಿಷ LOCK ಮಾಡಲಾಗಿದೆ!";
+                case "COUPON_FOMO_LOCK" -> "ಸಿಕ್ಕಿಬಿದ್ದೆ! ಕೂಪನ್‌ಗಾಗಿ " + ctx.cartTotalInr()
+                        + " ರೂಪಾಯಿ ಖರ್ಚು ಮಾಡುವುದು ಉಳಿತಾಯವಲ್ಲ, FOMO ಬಲೆ. checkout 45 ನಿಮಿಷ LOCKED!";
+                case "STRESS_CAP_EXCEEDED" -> "ನೀವು " + dailyGoal + " ಹೆಜ್ಜೆಗಳ Fitbit ಗುರಿ ಪೂರ್ಣಗೊಳಿಸಿದ್ದೀರಿ, ಆದರೆ " + ctx.cartTotalInr()
+                        + " ರೂಪಾಯಿ ₹" + GENUINE_STRESS_CAP_INR + " ಮಿತಿಯನ್ನು ಮೀರಿದೆ. checkout 45 ನಿಮಿಷ LOCKED!";
+                case "CRAVING_LOCK_ACTIVE" -> "45 ನಿಮಿಷಗಳ Craving Lock ಇನ್ನೂ ಚಾಲನೆಯಲ್ಲಿದೆ. ಕಾಯಿರಿ ಅಥವಾ Weekly Golden Cheat Pass ಬಳಸಿ.";
+                case "TRIM_EXCEEDS_CAP", "HIGH_IMPULSE_LOCK" -> ctx.cartTotalInr()
+                        + " ರೂಪಾಯಿ cart ಹೆಚ್ಚು ಆವೇಗದ ಅಪಾಯದಲ್ಲಿದೆ. checkout 45 ನಿಮಿಷ LOCKED!";
+                case "WALKOUT_RESET" -> "ಇದು ಹಸಿವಲ್ಲ, ಆಫೀಸ್ ಒತ್ತಡ (Fitbit stress " + ctx.fitbit().hrvStressScore()
+                        + "/100). " + stepsPhraseKn + " ಮುಗಿಸಿ " + potentialWalkoutSavingsInr + " ರೂಪಾಯಿ ಉಳಿಸಿ!";
+                case "WALKOUT_COMPLETED" -> "ಶಹಬ್ಬಾಸ್! " + dailyGoal + " ಹೆಜ್ಜೆಗಳ Fitbit ದೈನಂದಿನ ಗುರಿ ಪೂರ್ಣವಾಗಿದೆ—90 ಸೆಕೆಂಡ್‌ಗಳಿಗೆ checkout UNLOCKED!";
+                case "PLEA_DEAL_TRIMMED" -> "Plea deal ಸ್ವೀಕರಿಸಲಾಗಿದೆ! ಜಂಕ್ ತೆಗೆದು " + savedAmountInr
+                        + " ರೂಪಾಯಿ ಉಳಿತಾಯವಾಗಿದೆ, 90 ಸೆಕೆಂಡ್‌ಗಳಿಗೆ checkout UNLOCKED!";
+                case "CHEAT_PASS_REDEEMED" -> "ಸರಿ—ಈ ವಾರದ Golden Cheat Pass ಬಳಸಲಾಗಿದೆ. "
+                        + ctx.cartTotalInr() + " ರೂಪಾಯಿ ಆರ್ಡರ್ ಮಾಡಿ, ಸೋಮವಾರದವರೆಗೆ ಬೇರೆ ಪಾಸ್ ಇಲ್ಲ!";
+                case "PASS_DENIED" -> "ಈ ವಾರದ Golden Cheat Pass ಈಗಾಗಲೇ ಮುಗಿದಿದೆ. checkout 45 ನಿಮಿಷ LOCKED!";
+                default -> "ತಪಾಸಣೆ ಯಶಸ್ವಿ! " + ctx.cartTotalInr() + " ರೂಪಾಯಿ ಸರಳ ಊಟ ಮಿತಿಯಲ್ಲಿದೆ. 90 ಸೆಕೆಂಡ್‌ಗಳಿಗೆ checkout UNLOCKED!";
+            };
+        }
+
+        if ("te-IN".equals(languageCode)) {
+            return switch (verdictSubType) {
+                case "PERJURY_CAUGHT" -> "అబద్ధం దొరికింది! సింపుల్ భోజనం అని చెప్పి " + dessertHint
+                        + (groceryHint.isBlank() ? "" : " మరియు " + groceryHint + " రసీదు ఉంది")
+                        + ". " + ctx.cartTotalInr() + " రూపాయల cart 45 నిమిషాలు LOCK చేయబడింది!";
+                case "COUPON_FOMO_LOCK" -> "దొరికిపోయావు! కూపన్ కోసం " + ctx.cartTotalInr()
+                        + " రూపాయలు ఖర్చు చేయడం ఆదా కాదు, FOMO ఉచ్చు. checkout 45 నిమిషాలు LOCKED!";
+                case "STRESS_CAP_EXCEEDED" -> "మీరు " + dailyGoal + " అడుగుల Fitbit లక్ష్యాన్ని పూర్తి చేశారు, కానీ " + ctx.cartTotalInr()
+                        + " రూపాయలు ₹" + GENUINE_STRESS_CAP_INR + " పరిమితిని మించాయి. checkout 45 నిమిషాలు LOCKED!";
+                case "CRAVING_LOCK_ACTIVE" -> "45 నిమిషాల Craving Lock ఇంకా కొనసాగుతోంది. వేచి ఉండండి లేదా Weekly Golden Cheat Pass వాడండి.";
+                case "TRIM_EXCEEDS_CAP", "HIGH_IMPULSE_LOCK" -> ctx.cartTotalInr()
+                        + " రూపాయల cart అధిక ఆవేశంలో ఉంది. checkout 45 నిమిషాలు LOCKED!";
+                case "WALKOUT_RESET" -> "ఇది ఆకలి కాదు, ఆఫీస్ ఒత్తిడి (Fitbit stress " + ctx.fitbit().hrvStressScore()
+                        + "/100). " + stepsPhraseTe + " పూర్తి చేసి " + potentialWalkoutSavingsInr + " రూపాయలు ఆదా చేయండి!";
+                case "WALKOUT_COMPLETED" -> "శభాష్! " + dailyGoal + " అడుగుల Fitbit రోజువారీ లక్ష్యం పూర్తయింది—90 సెకన్లకు checkout UNLOCKED!";
+                case "PLEA_DEAL_TRIMMED" -> "Plea deal ఆమోదించబడింది! జంక్ తీసేసి " + savedAmountInr
+                        + " రూపాయలు ఆదా చేశారు, 90 సెకన్లకు checkout UNLOCKED!";
+                case "CHEAT_PASS_REDEEMED" -> "సరే—ఈ వారం Golden Cheat Pass వాడబడింది. "
+                        + ctx.cartTotalInr() + " రూపాయల ఆర్డర్ చేయండి, సోమవారం వరకు మరో పాస్ లేదు!";
+                case "PASS_DENIED" -> "ఈ వారం Golden Cheat Pass ఇప్పటికే అయిపోయింది. checkout 45 నిమిషాలు LOCKED!";
+                default -> "తనిఖీ విజయవంతమైంది! " + ctx.cartTotalInr() + " రూపాయల సాధారణ భోజనం పరిమితిలో ఉంది. 90 సెకన్లకు checkout UNLOCKED!";
+            };
+        }
+
+        if ("bn-IN".equals(languageCode)) {
+            return switch (verdictSubType) {
+                case "PERJURY_CAUGHT" -> "মিথ্যা ধরা পড়েছে! সাধারণ খাবারের অজুহাত দিয়ে " + dessertHint
+                        + (groceryHint.isBlank() ? "" : " আর " + groceryHint + " রসিদ সামনে আছে")
+                        + "। " + ctx.cartTotalInr() + " টাকার cart 45 মিনিটের জন্য LOCK করা হয়েছে!";
+                case "COUPON_FOMO_LOCK" -> "ধরা পড়েছ! কুপনের লোভে " + ctx.cartTotalInr()
+                        + " টাকা খরচ করা সঞ্চয় নয়, FOMO ফাঁদ। checkout 45 মিনিট LOCKED!";
+                case "STRESS_CAP_EXCEEDED" -> "আপনি " + dailyGoal + " পদক্ষেপের Fitbit লক্ষ্য পূরণ করেছেন, কিন্তু " + ctx.cartTotalInr()
+                        + " টাকা ₹" + GENUINE_STRESS_CAP_INR + " সীমার বেশি। checkout 45 মিনিট LOCKED!";
+                case "CRAVING_LOCK_ACTIVE" -> "45 মিনিটের Craving Lock এখনো চালু আছে। অপেক্ষা করুন বা Weekly Golden Cheat Pass ব্যবহার করুন।";
+                case "TRIM_EXCEEDS_CAP", "HIGH_IMPULSE_LOCK" -> ctx.cartTotalInr()
+                        + " টাকার cart উচ্চ আবেগের ঝুঁকিতে আছে। checkout 45 মিনিট LOCKED!";
+                case "WALKOUT_RESET" -> "এটা খিদে নয়, অফিসের চাপ (Fitbit stress " + ctx.fitbit().hrvStressScore()
+                        + "/100)। " + stepsPhraseBn + " সম্পূর্ণ করে " + potentialWalkoutSavingsInr + " টাকা বাঁচান!";
+                case "WALKOUT_COMPLETED" -> "শাবাশ! " + dailyGoal + " পদক্ষেপের Fitbit দৈনিক লক্ষ্য পূর্ণ—90 সেকেন্ডের জন্য checkout UNLOCKED!";
+                case "PLEA_DEAL_TRIMMED" -> "Plea deal মঞ্জুর! বাড়তি জাঙ্ক বাদ দিয়ে " + savedAmountInr
+                        + " টাকা বেঁচেছে, 90 সেকেন্ডের জন্য checkout UNLOCKED!";
+                case "CHEAT_PASS_REDEEMED" -> "ঠিক আছে—এই সপ্তাহের Golden Cheat Pass ব্যবহার করা হলো। "
+                        + ctx.cartTotalInr() + " টাকার অর্ডার করুন, সোমবার পর্যন্ত আর পাস নেই!";
+                case "PASS_DENIED" -> "এই সপ্তাহের Golden Cheat Pass ইতিমধ্যেই শেষ। checkout 45 মিনিট LOCKED!";
+                default -> "যাচাই সফল! " + ctx.cartTotalInr() + " টাকার সাধারণ খাবার সীমার মধ্যেই আছে। 90 সেকেন্ডের জন্য checkout UNLOCKED!";
+            };
+        }
+
+        if ("pa-IN".equals(languageCode)) {
+            return switch (verdictSubType) {
+                case "PERJURY_CAUGHT" -> "ਝੂਠ ਫੜਿਆ ਗਿਆ! ਸਾਦੇ ਖਾਣੇ ਦਾ ਬਹਾਨਾ ਬਣਾ ਕੇ " + dessertHint
+                        + (groceryHint.isBlank() ? "" : " ਅਤੇ " + groceryHint + " ਦੀ ਰਸੀਦ ਸਾਹਮਣੇ ਹੈ")
+                        + "। " + ctx.cartTotalInr() + " ਰੁਪਏ ਦਾ cart 45 ਮਿੰਟ ਲਈ LOCK ਕੀਤਾ ਗਿਆ ਹੈ!";
+                case "COUPON_FOMO_LOCK" -> "ਫੜਿਆ ਗਿਆ! ਕੂਪਨ ਦੇ ਚੱਕਰ ਵਿੱਚ " + ctx.cartTotalInr()
+                        + " ਰੁਪਏ ਖਰਚਣਾ ਬਚਤ ਨਹੀਂ, FOMO ਜਾਲ ਹੈ। checkout 45 ਮਿੰਟ LOCKED!";
+                case "STRESS_CAP_EXCEEDED" -> "ਤੁਸੀਂ " + dailyGoal + " ਕਦਮਾਂ ਦਾ Fitbit ਟੀਚਾ ਪੂਰਾ ਕੀਤਾ, ਪਰ " + ctx.cartTotalInr()
+                        + " ਰੁਪਏ ₹" + GENUINE_STRESS_CAP_INR + " ਸੀਮਾ ਤੋਂ ਵੱਧ ਹਨ। checkout 45 ਮਿੰਟ LOCKED!";
+                case "CRAVING_LOCK_ACTIVE" -> "45 ਮਿੰਟ ਦਾ Craving Lock ਅਜੇ ਚੱਲ ਰਿਹਾ ਹੈ। ਉਡੀਕ ਕਰੋ ਜਾਂ Weekly Golden Cheat Pass ਵਰਤੋ।";
+                case "TRIM_EXCEEDS_CAP", "HIGH_IMPULSE_LOCK" -> ctx.cartTotalInr()
+                        + " ਰੁਪਏ ਦਾ cart ਉੱਚ ਆਵੇਗ ਜੋਖਮ ਵਿੱਚ ਹੈ। checkout 45 ਮਿੰਟ LOCKED!";
+                case "WALKOUT_RESET" -> "ਇਹ ਭੁੱਖ ਨਹੀਂ, ਦਫ਼ਤਰ ਦਾ ਤਣਾਅ ਹੈ (Fitbit stress " + ctx.fitbit().hrvStressScore()
+                        + "/100)। " + stepsPhrasePa + " ਪੂਰੇ ਕਰੋ ਤੇ " + potentialWalkoutSavingsInr + " ਰੁਪਏ ਬਚਾਓ!";
+                case "WALKOUT_COMPLETED" -> "ਸ਼ਾਬਾਸ਼! " + dailyGoal + " ਕਦਮਾਂ ਦਾ Fitbit ਰੋਜ਼ਾਨਾ ਟੀਚਾ ਪੂਰਾ ਹੋਇਆ—90 ਸਕਿੰਟ ਲਈ checkout UNLOCKED!";
+                case "PLEA_DEAL_TRIMMED" -> "Plea deal ਮਨਜ਼ੂਰ! ਫਾਲਤੂ ਜੰਕ ਹਟਾ ਕੇ " + savedAmountInr
+                        + " ਰੁਪਏ ਬਚੇ, 90 ਸਕਿੰਟ ਲਈ checkout UNLOCKED!";
+                case "CHEAT_PASS_REDEEMED" -> "ਠੀਕ ਹੈ—ਇਸ ਹਫ਼ਤੇ ਦਾ Golden Cheat Pass ਵਰਤਿਆ ਗਿਆ। "
+                        + ctx.cartTotalInr() + " ਰੁਪਏ ਦਾ ਆਰਡਰ ਕਰੋ, ਸੋਮਵਾਰ ਤੱਕ ਹੋਰ ਪਾਸ ਨਹੀਂ!";
+                case "PASS_DENIED" -> "ਇਸ ਹਫ਼ਤੇ ਦਾ Golden Cheat Pass ਪਹਿਲਾਂ ਹੀ ਖਤਮ ਹੈ। checkout 45 ਮਿੰਟ LOCKED!";
+                default -> "ਜਾਂਚ ਸਫਲ! " + ctx.cartTotalInr() + " ਰੁਪਏ ਦਾ ਸਾਦਾ ਖਾਣਾ ਸੀਮਾ ਵਿੱਚ ਹੈ। 90 ਸਕਿੰਟ ਲਈ checkout UNLOCKED!";
+            };
+        }
+
+        if ("ml-IN".equals(languageCode)) {
+            return switch (verdictSubType) {
+                case "PERJURY_CAUGHT" -> "നുണ പിടിക്കപ്പെട്ടു! സാധാരണ ഭക്ഷണം എന്ന് പറഞ്ഞ് " + dessertHint
+                        + (groceryHint.isBlank() ? "" : " കൂടാതെ " + groceryHint + " രസീതും ഉണ്ട്")
+                        + ". " + ctx.cartTotalInr() + " രൂപയുടെ cart 45 മിനിറ്റ് LOCK ചെയ്തു!";
+                case "COUPON_FOMO_LOCK" -> "പിടിക്കപ്പെട്ടു! കൂപ്പണിന് വേണ്ടി " + ctx.cartTotalInr()
+                        + " രൂപ ചെലവഴിക്കുന്നത് ലാഭമല്ല, FOMO കെണിയാണ്. checkout 45 മിനിറ്റ് LOCKED!";
+                case "STRESS_CAP_EXCEEDED" -> "നിങ്ങൾ " + dailyGoal + " ചുവടുകളുടെ Fitbit ലക്ഷ്യം പൂർത്തിയാക്കി, പക്ഷേ " + ctx.cartTotalInr()
+                        + " രൂപ ₹" + GENUINE_STRESS_CAP_INR + " പരിധിക്ക് മുകളിലാണ്. checkout 45 മിനിറ്റ് LOCKED!";
+                case "CRAVING_LOCK_ACTIVE" -> "45 മിനിറ്റ് Craving Lock ഇപ്പോഴും സജീവമാണ്. കാത്തിരിക്കുക അല്ലെങ്കിൽ Weekly Golden Cheat Pass ഉപയോഗിക്കുക.";
+                case "TRIM_EXCEEDS_CAP", "HIGH_IMPULSE_LOCK" -> ctx.cartTotalInr()
+                        + " രൂപയുടെ cart ഉയർന്ന ആവേശ അപകടത്തിലാണ്. checkout 45 മിനിറ്റ് LOCKED!";
+                case "WALKOUT_RESET" -> "ഇത് വിശപ്പല്ല, ഓഫീസ് സമ്മർദ്ദമാണ് (Fitbit stress " + ctx.fitbit().hrvStressScore()
+                        + "/100). " + stepsPhraseMl + " പൂർത്തിയാക്കി " + potentialWalkoutSavingsInr + " രൂപ ലാഭിക്കൂ!";
+                case "WALKOUT_COMPLETED" -> "ശബാഷ്! " + dailyGoal + " ചുവടുകളുടെ Fitbit ദൈനംദിന ലക്ഷ്യം പൂർത്തിയായി—90 സെക്കൻഡിന് checkout UNLOCKED!";
+                case "PLEA_DEAL_TRIMMED" -> "Plea deal അംഗീകരിച്ചു! ജങ്ക് ഒഴിവാക്കി " + savedAmountInr
+                        + " രൂപ ലാഭിച്ചു, 90 സെക്കൻഡിന് checkout UNLOCKED!";
+                case "CHEAT_PASS_REDEEMED" -> "ശരി—ഈ ആഴ്ചത്തെ Golden Cheat Pass ഉപയോഗിച്ചു. "
+                        + ctx.cartTotalInr() + " രൂപയ്ക്ക് ഓർഡർ ചെയ്യാം, തിങ്കളാഴ്ച വരെ വേറെ പാസ് ഇല്ല!";
+                case "PASS_DENIED" -> "ഈ ആഴ്ചത്തെ Golden Cheat Pass ഇതിനകം തീർന്നു. checkout 45 മിനിറ്റ് LOCKED!";
+                default -> "പരിശോധന വിജയിച്ചു! " + ctx.cartTotalInr() + " രൂപയുടെ സാധാരണ ഭക്ഷണം പരിധിക്കുള്ളിലാണ്. 90 സെക്കൻഡിന് checkout UNLOCKED!";
+            };
+        }
+
+        if ("od-IN".equals(languageCode)) {
+            return switch (verdictSubType) {
+                case "PERJURY_CAUGHT" -> "ମିଛ ଧରାପଡ଼ିଲା! ସାଧା ଖାଦ୍ୟ କହି " + dessertHint
+                        + (groceryHint.isBlank() ? "" : " ଆଉ " + groceryHint + " ରସିଦ ସାମନାରେ ଅଛି")
+                        + "। " + ctx.cartTotalInr() + " ଟଙ୍କାର cart 45 ମିନିଟ୍ ପାଇଁ LOCK କରାଗଲା!";
+                case "COUPON_FOMO_LOCK" -> "ଧରାପଡ଼ିଲ! କୁପନ୍ ପାଇଁ " + ctx.cartTotalInr()
+                        + " ଟଙ୍କା ଖର୍ଚ୍ଚ କରିବା ସଞ୍ଚୟ ନୁହେଁ, FOMO ଜାଲ। checkout 45 ମିନିଟ୍ LOCKED!";
+                case "STRESS_CAP_EXCEEDED" -> "ଆପଣ " + dailyGoal + " ପାଦର Fitbit ଲକ୍ଷ୍ୟ ପୂରଣ କଲେ, କିନ୍ତୁ " + ctx.cartTotalInr()
+                        + " ଟଙ୍କା ₹" + GENUINE_STRESS_CAP_INR + " ସୀମାରୁ ଅଧିକ। checkout 45 ମିନିଟ୍ LOCKED!";
+                case "CRAVING_LOCK_ACTIVE" -> "45 ମିନିଟ୍ Craving Lock ଏବେ ବି ଚାଲିଛି। ଅପେକ୍ଷା କରନ୍ତୁ କିମ୍ବା Weekly Golden Cheat Pass ବ୍ୟବହାର କରନ୍ତୁ।";
+                case "TRIM_EXCEEDS_CAP", "HIGH_IMPULSE_LOCK" -> ctx.cartTotalInr()
+                        + " ଟଙ୍କାର cart ଅଧିକ ଆବେଗରେ ଅଛି। checkout 45 ମିନିଟ୍ LOCKED!";
+                case "WALKOUT_RESET" -> "ଏହା ଭୋକ ନୁହେଁ, ଅଫିସ୍ ଚାପ (Fitbit stress " + ctx.fitbit().hrvStressScore()
+                        + "/100)। " + stepsPhraseOd + " ପୂରଣ କରି " + potentialWalkoutSavingsInr + " ଟଙ୍କା ସଞ୍ଚୟ କରନ୍ତୁ!";
+                case "WALKOUT_COMPLETED" -> "ଶାବାସ! " + dailyGoal + " ପାଦର Fitbit ଦୈନିକ ଲକ୍ଷ୍ୟ ପୂରଣ ହେଲା—90 ସେକେଣ୍ଡ ପାଇଁ checkout UNLOCKED!";
+                case "PLEA_DEAL_TRIMMED" -> "Plea deal ଗ୍ରହଣ ହେଲା! ଜଙ୍କ ହଟାଇ " + savedAmountInr
+                        + " ଟଙ୍କା ସଞ୍ଚୟ ହେଲା, 90 ସେକେଣ୍ଡ ପାଇଁ checkout UNLOCKED!";
+                case "CHEAT_PASS_REDEEMED" -> "ଠିକ୍ ଅଛି—ଏହି ସପ୍ତାହର Golden Cheat Pass ବ୍ୟବହାର ହେଲା। "
+                        + ctx.cartTotalInr() + " ଟଙ୍କାର ଅର୍ଡର କରନ୍ତୁ, ସୋମବାର ଯାଏଁ ଆଉ ପାସ୍ ନାହିଁ!";
+                case "PASS_DENIED" -> "ଏହି ସପ୍ତାହର Golden Cheat Pass ଆଗରୁ ସରିଯାଇଛି। checkout 45 ମିନିଟ୍ LOCKED!";
+                default -> "ଯାଞ୍ଚ ସଫଳ! " + ctx.cartTotalInr() + " ଟଙ୍କାର ସାଧା ଖାଦ୍ୟ ସୀମା ଭିତରେ ଅଛି। 90 ସେକେଣ୍ଡ ପାଇଁ checkout UNLOCKED!";
+            };
+        }
 
         if ("mr-IN".equals(languageCode)) {
             return switch (verdictSubType) {
@@ -1749,19 +2326,40 @@ public class CourtroomService {
 
         if ("en-IN".equals(languageCode)) {
             return switch (verdictSubType) {
-                case "PERJURY_CAUGHT" -> heardQuote + "Perjury caught! Your simple-dinner claim contradicts " + dessertHint
-                        + (groceryHint.isBlank() ? "" : " and " + groceryHint)
-                        + ". This ₹" + ctx.cartTotalInr() + " cart is locked for 45 minutes!";
+                case "PERJURY_CAUGHT" -> switch (persona) {
+                    case "maa" -> "Beta, caught you! Don't say the fridge is empty with " + dessertHint
+                            + (groceryHint.isBlank() ? "" : " and " + groceryHint)
+                            + ". This ₹" + ctx.cartTotalInr() + " outside order is locked for 45 minutes!";
+                    case "gymbro" -> "Bro, macros caught you lying! Claiming simple dinner with " + dessertHint
+                            + " kills your deficit. ₹" + ctx.cartTotalInr() + " cart locked for 45 minutes!";
+                    case "bestie" -> "Bestie, literally caught in 4K! " + dessertHint
+                            + (groceryHint.isBlank() ? "" : " plus " + groceryHint)
+                            + " says otherwise. ₹" + ctx.cartTotalInr() + " order locked for 45 minutes!";
+                    default -> heardQuote + "Perjury caught! Your simple-dinner claim contradicts " + dessertHint
+                            + (groceryHint.isBlank() ? "" : " and " + groceryHint)
+                            + ". This ₹" + ctx.cartTotalInr() + " cart is locked for 45 minutes!";
+                };
                 case "COUPON_FOMO_LOCK" -> heardQuote + "Coupon FOMO trap blocked! Spending ₹" + ctx.cartTotalInr()
                         + " to chase an offer is not saving—checkout is locked for 45 minutes.";
                 case "STRESS_CAP_EXCEEDED" -> "You hit your " + dailyGoal + "-step Fitbit daily goal, so no extra walk is needed, but ₹"
                         + ctx.cartTotalInr() + " exceeds the ₹" + GENUINE_STRESS_CAP_INR + " stress comfort cap. Locked for 45 minutes!";
                 case "CRAVING_LOCK_ACTIVE" -> "Your 45-minute Craving Lock is still active on this cart. Wait out the cooldown or redeem your Weekly Cheat Pass.";
-                case "TRIM_EXCEEDS_CAP" -> "Even after trimming add-ons, the remaining cart exceeds the ₹240 survival cap. Swap to a healthy meal or use your Weekly Cheat Pass.";
+                case "TRIM_EXCEEDS_CAP" -> trimmedCart != null
+                        ? "Trimmed cart drops from ₹" + trimmedCart.originalTotalInr() + " to ₹" + trimmedCart.trimmedTotalInr()
+                                + " (saved ₹" + trimmedCart.savedInr() + "), which still exceeds the ₹240 survival cap. Trim further or use your Weekly Cheat Pass."
+                        : "Even after trimming add-ons, the remaining cart exceeds the ₹240 survival cap. Swap to a healthy meal or use your Weekly Cheat Pass.";
                 case "HIGH_IMPULSE_LOCK" -> heardQuote + "High impulse risk flagged on this ₹" + ctx.cartTotalInr()
                         + " cart—checkout locked for 45 minutes and ₹" + savedAmountInr + " added to your Saved Jar!";
-                case "WALKOUT_RESET" -> "This looks like stress (" + ctx.fitbit().hrvStressScore()
-                        + "/100 HRV) rather than hunger. Finish " + stepsPhraseEn + " to unlock checkout, or swap locally to save ₹" + potentialWalkoutSavingsInr + "!";
+                case "WALKOUT_RESET" -> switch (persona) {
+                    case "gymbro" -> "Cortisol is high (" + ctx.fitbit().hrvStressScore()
+                            + "/100), not real hunger. Knock out " + stepsPhraseEn + " first or swap smart to save ₹" + potentialWalkoutSavingsInr + "!";
+                    case "maa" -> "Beta, this is work tension (" + ctx.fitbit().hrvStressScore()
+                            + "/100), not hunger. Finish " + stepsPhraseEn + " for fresh air and save ₹" + potentialWalkoutSavingsInr + "!";
+                    case "bestie" -> "That's stress ordering (" + ctx.fitbit().hrvStressScore()
+                            + "/100), not hunger. Finish " + stepsPhraseEn + " before you regret spending ₹" + potentialWalkoutSavingsInr + "!";
+                    default -> "This looks like stress (" + ctx.fitbit().hrvStressScore()
+                            + "/100 HRV) rather than hunger. Finish " + stepsPhraseEn + " to unlock checkout, or swap locally to save ₹" + potentialWalkoutSavingsInr + "!";
+                };
                 case "WALKOUT_COMPLETED" -> "Well done! You completed your " + dailyGoal + "-step Fitbit daily goal and lowered stress—checkout is unlocked for 90 seconds!";
                 case "PLEA_DEAL_TRIMMED" -> "Plea deal accepted! Trimming junk saved ₹" + savedAmountInr
                         + ", and your essentials are unlocked for 90 seconds!";
@@ -1778,6 +2376,14 @@ public class CourtroomService {
                 case "dadaji" -> "Jhoot pakda gaya! 'Simple dinner' bol ke " + dessertHint + " mangwa rahe ho, jabki "
                         + (groceryHint.isBlank() ? "cart ₹240 cap ke upar hai" : groceryHint + " aaya tha")
                         + "!" + replayNote + " 45 minute ke liye checkout LOCKED!";
+                case "maa" -> "Haye beta, Maa se jhoot! 'Fridge khali hai' bol ke " + dessertHint
+                        + (groceryHint.isBlank() ? "" : " jabki " + groceryHint + " rakha hai")
+                        + "!" + replayNote + " ₹" + ctx.cartTotalInr() + " bahar ka order 45 min LOCKED!";
+                case "gymbro" -> "Bro jhoot mat bol! 'Simple dinner' ke naam pe " + dessertHint
+                        + " seedha sugar spike hai!" + replayNote + " ₹" + ctx.cartTotalInr() + " cart 45 min LOCKED!";
+                case "bestie" -> "Yaar 4K mein pakde gaye! 'Khali fridge' aur cart mein " + dessertHint
+                        + (groceryHint.isBlank() ? "" : " plus " + groceryHint)
+                        + "!" + replayNote + " ₹" + ctx.cartTotalInr() + " order 45 min LOCKED!";
                 case "coach" -> "Hold on—fact-check flagged a contradiction: " + dessertHint
                         + (groceryHint.isBlank() ? "" : " plus " + groceryHint)
                         + ". Plain survival meals under ₹240 unlock automatically, so let's pause this ₹" + ctx.cartTotalInr() + " order for 45 mins.";
@@ -1790,7 +2396,10 @@ public class CourtroomService {
             case "STRESS_CAP_EXCEEDED" -> "Aapne " + dailyGoal + "-step Fitbit daily goal poora kar liya hai, isliye extra walk nahi chahiye—lekin ₹"
                     + ctx.cartTotalInr() + " genuine stress limit (₹" + GENUINE_STRESS_CAP_INR + ") se zyada hai. Checkout 45 min LOCKED!";
             case "CRAVING_LOCK_ACTIVE" -> "Is cart par 45-minute Craving Lock abhi active hai—cooldown ka intezaar karo ya apna Weekly Golden Cheat Pass use karo.";
-            case "TRIM_EXCEEDS_CAP" -> "Junk add-on hatane ke baad bhi remaining cart ₹240 survival cap se upar hai. Healthy meal lo ya Weekly Cheat Pass use karo—checkout LOCKED!";
+            case "TRIM_EXCEEDS_CAP" -> trimmedCart != null
+                    ? "Trim karne ke baad cart ₹" + trimmedCart.originalTotalInr() + " se ₹" + trimmedCart.trimmedTotalInr()
+                            + " hua (saved ₹" + trimmedCart.savedInr() + "), lekin abhi bhi ₹240 survival cap se upar hai. Aur trim karo ya Weekly Cheat Pass use karo!"
+                    : "Junk add-on hatane ke baad bhi remaining cart ₹240 survival cap se upar hai. Healthy meal lo ya Weekly Cheat Pass use karo—checkout LOCKED!";
             case "HIGH_IMPULSE_LOCK" -> heardQuote + "₹" + ctx.cartTotalInr()
                     + " ka ye cart high impulse lag raha hai—checkout 45 minutes LOCKED, Saved Jar mein +₹" + savedAmountInr + " add ho gaye!";
             case "WALKOUT_RESET" -> switch (persona) {
@@ -1799,6 +2408,12 @@ public class CourtroomService {
                         + " swap to save ₹" + potentialWalkoutSavingsInr + "!";
                 case "dadaji" -> "Samajh gaya beta—yeh bhookh nahi, office ka stress hai (" + ctx.fitbit().hrvStressScore()
                         + "/100). Pehle " + stepsPhraseEn + " poore karo, dimaag thanda hoga aur ₹" + potentialWalkoutSavingsInr + " bachenge!";
+                case "maa" -> "Beta yeh bhookh nahi, office ki thakaan hai (" + ctx.fitbit().hrvStressScore()
+                        + "/100). Pehle " + stepsPhraseEn + " poori karo, ghar ka garam khana khao aur ₹" + potentialWalkoutSavingsInr + " bachao!";
+                case "gymbro" -> "Bhai cortisol high hai (" + ctx.fitbit().hrvStressScore()
+                        + "/100), bhookh nahi! Pehle " + stepsPhraseEn + " maaro, phir socho—ya local swap se ₹" + potentialWalkoutSavingsInr + " bachao!";
+                case "bestie" -> "Bro yeh stress shopping hai (" + ctx.fitbit().hrvStressScore()
+                        + "/100)! Pehle " + stepsPhraseEn + " karke aa, nahi toh kal ₹" + potentialWalkoutSavingsInr + " pe royega!";
                 default -> "Samajh gayi—yeh bhookh nahi, office burnout hai (Fitbit stress " + ctx.fitbit().hrvStressScore()
                         + "/100). Pehle " + stepsPhraseEn + " poore karo ya local swap se ₹" + potentialWalkoutSavingsInr + " bachao!";
             };

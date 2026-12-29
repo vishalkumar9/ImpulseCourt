@@ -604,8 +604,8 @@ public class SarvamAiClient {
 
     /**
      * 4b. Bulbul v4 Flash — Persona-aware TTS that selects a distinct Indian voice per persona
-     * ({@code didi} = female CA Didi, {@code dadaji} = male strict Dadaji, {@code coach} = calm Walk-Out Coach)
-     * with automatic same-gender speaker fallback if Bulbul rejects a candidate ID.
+     * ({@code didi}, {@code dadaji}, {@code coach}, {@code maa}, {@code gymbro}, {@code bestie})
+     * with automatic speaker fallback if Bulbul rejects a candidate ID.
      */
     public TtsResult synthesizeJudgeVoice(
             String caseId,
@@ -774,18 +774,49 @@ public class SarvamAiClient {
         String normalizedPersona = persona == null ? "didi" : persona.trim().toLowerCase(Locale.ROOT);
         SarvamProperties.Tts tts = properties.tts();
 
-        if (normalizedPersona.contains("dadaji") || normalizedPersona.contains("strict")) {
+        if (normalizedPersona.contains("maa") || normalizedPersona.contains("mom")
+                || normalizedPersona.contains("mummy") || normalizedPersona.contains("mother")
+                || normalizedPersona.contains("amma") || normalizedPersona.contains("ammi")) {
+            // Indian Mom (Maa): Warm dramatic female voice candidates
+            addUnique(candidates, tts != null ? tts.effectiveMaaSpeaker() : "ishita_hi_devotional");
+            addUnique(candidates, "ishita_hi_devotional");
+            addUnique(candidates, "aparna_hi_customer");
+            addUnique(candidates, "roopa_hi_companion");
+            addUnique(candidates, "shalini_enhi_companion");
+            addUnique(candidates, "simran_en_customer");
+        } else if (normalizedPersona.contains("gymbro") || normalizedPersona.contains("gym")
+                || normalizedPersona.contains("fitness") || normalizedPersona.contains("macro")
+                || normalizedPersona.contains("nutrition")) {
+            // Gym & Macro Coach: Energetic male coach candidates
+            addUnique(candidates, tts != null ? tts.effectiveGymbroSpeaker() : "rohan_en_recovery");
+            addUnique(candidates, "rohan_en_recovery");
+            addUnique(candidates, "shubh_enhi_ads");
+            addUnique(candidates, "sunny_en_social");
+            addUnique(candidates, "shubh_hi_ecomm");
+        } else if (normalizedPersona.contains("bestie") || normalizedPersona.contains("friend")
+                || normalizedPersona.contains("sarcastic") || normalizedPersona.contains("yaar")
+                || normalizedPersona.contains("bro")) {
+            // Sarcastic Bestie: Upbeat peer voice candidates
+            addUnique(candidates, tts != null ? tts.effectiveBestieSpeaker() : "sunny_en_social");
+            addUnique(candidates, "sunny_en_social");
+            addUnique(candidates, "shubh_enhi_ads");
+            addUnique(candidates, "rohan_en_recovery");
+            addUnique(candidates, "shalini_enhi_companion");
+        } else if (normalizedPersona.contains("dadaji") || normalizedPersona.contains("strict")
+                || normalizedPersona.contains("grandpa") || normalizedPersona.contains("dada")) {
+            // Strict Dadaji: Stern male voice candidates
             addUnique(candidates, tts != null ? tts.effectiveDadajiSpeaker() : "shubh_enhi_ads");
             addUnique(candidates, "shubh_enhi_ads");
             addUnique(candidates, "rohan_en_recovery");
             addUnique(candidates, "shubh_hi_ecomm");
             addUnique(candidates, "sunny_en_social");
         } else if (normalizedPersona.contains("coach") || normalizedPersona.contains("walk")) {
+            // Walk-Out Coach: Calm companion voice candidates
             addUnique(candidates, tts != null ? tts.effectiveCoachSpeaker() : "roopa_hi_companion");
             addUnique(candidates, "roopa_hi_companion");
             addUnique(candidates, "simran_en_customer");
             addUnique(candidates, "shalini_enhi_companion");
-            addUnique(candidates, "sunny_en_social");
+            addUnique(candidates, "aparna_hi_customer");
             addUnique(candidates, "shubh_enhi_ads");
         } else {
             // Default / CA Didi: Female voice candidates first
@@ -1446,7 +1477,7 @@ public class SarvamAiClient {
                         properties.models().saaras(),
                         SAARAS_STT_URL,
                         "api-subscription-key",
-                        "Transcribes Hinglish and Indian-English voice defenses with mode=codemix"
+                        "Transcribes voice defenses across 12 Indian languages with mode=codemix"
                 ),
                 new ProductSpec(
                         "Sarvam Prism",
@@ -1462,7 +1493,7 @@ public class SarvamAiClient {
                         properties.models().chat(),
                         SARVAM_105B_CHAT_URL,
                         "Authorization: Bearer",
-                        "Generates sharp Hinglish prosecutor indictments citing cart, Fitbit, and cross-app history"
+                        "Powers 6 distinct courtroom personas across 12 Indian languages citing cart, Fitbit, and cross-app history"
                 ),
                 new ProductSpec(
                         "Bulbul v4 Flash",
@@ -1470,7 +1501,7 @@ public class SarvamAiClient {
                         properties.models().bulbul(),
                         BULBUL_TTS_URL,
                         "api-subscription-key",
-                        "Synthesizes low-latency courtroom voice playback with preset audio caching"
+                        "Synthesizes low-latency voice playback for 6 courtroom personas across 12 Indian languages with opening-audio caching"
                 ),
                 new ProductSpec(
                         "Sarvam Vision",
@@ -1486,7 +1517,7 @@ public class SarvamAiClient {
                         properties.effectiveMayuraModel(),
                         MAYURA_TRANSLATE_URL,
                         "api-subscription-key",
-                        "Localizes verdicts and savings summaries across Hinglish, Hindi, Tamil, Marathi, Kannada, and Bengali"
+                        "Localizes verdicts and savings summaries across 11 Indian languages (Hindi, Gujarati, Tamil, Kannada, Telugu, Bengali, Punjabi, Marathi, Malayalam, Odia, English)"
                 )
         );
     }
@@ -1527,6 +1558,15 @@ public class SarvamAiClient {
         String transcript = switch (lang) {
             case "mr-IN" -> "घरी फ्रिज अगदी रिकामा आहे आणि आज खूप stress होता, फक्त साधं dinner मागवतोय.";
             case "mai-IN" -> "घर मे फ्रिज एकदम खाली अछि आ आज बहुत stress छल, बस साधारण dinner मंगबा रहल छी।";
+            case "gu-IN" -> "ઘરમાં ફ્રિજ બિલકુલ ખાલી છે અને આજે ખૂબ stress હતો, બસ સાદું જમવાનું મંગાવું છું.";
+            case "ta-IN" -> "வீட்டில் ஃபிரிட்ஜ் முற்றிலும் காலியாக உள்ளது, இன்று அதிக stress இருந்தது, சாதாரண சாப்பாடு தான் ஆர்டர் செய்கிறேன்.";
+            case "kn-IN" -> "ಮನೆಯಲ್ಲಿ ಫ್ರಿಡ್ಜ್ ಪೂರ್ತಿ ಖಾಲಿ ಇದೆ ಮತ್ತು ಇಂದು ತುಂಬಾ stress ಇತ್ತು, ಸುಮ್ಮನೆ ಸರಳ ಊಟ ಆರ್ಡರ್ ಮಾಡ್ತಿದ್ದೇನೆ.";
+            case "te-IN" -> "ఇంట్లో ఫ్రిజ్ పూర్తిగా ఖాళీగా ఉంది మరియు ఈరోజు చాలా stress ఉండింది, సింపుల్ భోజనం మాత్రమే ఆర్డర్ చేస్తున్నాను.";
+            case "bn-IN" -> "বাড়িতে ফ্রিজ একদম খালি আর আজ খুব stress ছিল, শুধু সাধারণ খাবার অর্ডার করছি।";
+            case "pa-IN" -> "ਘਰ ਵਿੱਚ ਫਰਿੱਜ ਬਿਲਕੁਲ ਖਾਲੀ ਹੈ ਤੇ ਅੱਜ ਬਹੁਤ stress ਸੀ, ਬਸ ਸਾਦਾ ਖਾਣਾ ਮੰਗਵਾ ਰਿਹਾ ਹਾਂ।";
+            case "ml-IN" -> "വീട്ടിൽ ഫ്രിഡ്ജ് പൂർണമായും കാലിയാണ്, ഇന്ന് ഭയങ്കര stress ആയിരുന്നു, സാധാരണ ഭക്ഷണം മാത്രം ഓർഡർ ചെയ്യുകയാണ്.";
+            case "od-IN", "or-IN" -> "ଘରେ ଫ୍ରିଜ୍ ପୂରା ଖାଲି ଅଛି ଆଉ ଆଜି ବହୁତ stress ଥିଲା, ଖାଲି ସାଧା ଖାଦ୍ୟ ଅର୍ଡର କରୁଛି।";
+            case "en-IN" -> "My fridge is genuinely empty and it was a really stressful day, just ordering a simple dinner.";
             default -> "Yaar fridge bilkul khaali hai aur bahut stressful din tha, bas simple dinner mangwa raha hoon.";
         };
         return new SttResult(
@@ -1546,6 +1586,9 @@ public class SarvamAiClient {
             return "hi-IN";
         }
         String trimmed = requestedLanguageCode.trim();
+        if ("or-in".equalsIgnoreCase(trimmed) || "or".equalsIgnoreCase(trimmed)) {
+            return "od-IN";
+        }
         if (BULBUL_V4_SUPPORTED_LANGUAGES.contains(trimmed)) {
             return trimmed;
         }
@@ -1553,12 +1596,21 @@ public class SarvamAiClient {
         return "hi-IN";
     }
 
-    private static String normalizeTextForTts(String text, String languageCode) {
+    static String normalizeTextForTts(String text, String languageCode) {
         if (text == null || text.isBlank()) {
             return "";
         }
-        String currencyWord = switch (languageCode == null ? "hi-IN" : languageCode.trim()) {
+        String code = languageCode == null ? "hi-IN" : languageCode.trim();
+        String currencyWord = switch (code) {
+            case "gu-IN" -> "રૂપિયા ";
+            case "ta-IN" -> "ரூபாய் ";
+            case "kn-IN" -> "ರೂಪಾಯಿ ";
+            case "te-IN" -> "రూపాయలు ";
+            case "bn-IN" -> "টাকা ";
+            case "pa-IN" -> "ਰੁਪਏ ";
             case "mr-IN" -> "रुपये ";
+            case "ml-IN" -> "രൂപ ";
+            case "od-IN", "or-IN" -> "ଟଙ୍କା ";
             case "mai-IN" -> "टका ";
             case "en-IN" -> "rupees ";
             default -> "rupaye ";
@@ -2123,6 +2175,7 @@ public class SarvamAiClient {
                     .replace("45-Minute Craving Lock", "৪৫ মিনিটের লক")
                     .replace("Checkout Unlocked", "চেকআউট আনলক")
                     .replace("Plea Deal Accepted", "আপস মঞ্জুর হয়েছে")
+                    .replace("Checkout decision recorded", "চেকআউট সিদ্ধান্ত নথিভুক্ত হয়েছে")
                     .replace("You saved", "আপনি সাশ্রয় করেছেন")
                     .replace("on this checkout trial", "এই চেকআউট ট্রায়ালে")
                     .replace("Total Saved Jar", "মোট সঞ্চয়")
@@ -2130,6 +2183,71 @@ public class SarvamAiClient {
                     .replace("impulses beaten", "আবেগ জয় করা হয়েছে")
                     .replace("across", "মোট")
                     .replace("Weekly Cheat Passes remaining", "সাপ্তাহিক চিট পাস বাকি");
+            case "gu-IN" -> text
+                    .replace("PERJURY CAUGHT", "જૂઠ પકડાયું")
+                    .replace("45-Minute Craving Lock", "45 મિનિટનો ક્રેવિંગ લોક")
+                    .replace("Checkout Unlocked", "ચેકઆઉટ અનલોક")
+                    .replace("Plea Deal Accepted", "પ્લી ડીલ મંજૂર")
+                    .replace("Checkout decision recorded", "ચેકઆઉટ નિર્ણય નોંધાયો")
+                    .replace("You saved", "તમે બચાવ્યા")
+                    .replace("on this checkout trial", "આ ચેકઆઉટ ટ્રાયલમાં")
+                    .replace("Total Saved Jar", "કુલ બચત")
+                    .replace("impulse(s) beaten", "આવેગ જીત્યા")
+                    .replace("impulses beaten", "આવેગ જીત્યા")
+                    .replace("across", "કુલ")
+                    .replace("Weekly Cheat Passes remaining", "સાપ્તાહિક ચીટ પાસ બાકી");
+            case "te-IN" -> text
+                    .replace("PERJURY CAUGHT", "అబద్ధం దొరికింది")
+                    .replace("45-Minute Craving Lock", "45 నిమిషాల క్రేవింగ్ లాక్")
+                    .replace("Checkout Unlocked", "చెక్‌అవుట్ అన్‌లాక్")
+                    .replace("Plea Deal Accepted", "ప్లీ డీల్ ఆమోదించబడింది")
+                    .replace("Checkout decision recorded", "చెక్‌అవుట్ నిర్ణయం నమోదైంది")
+                    .replace("You saved", "మీరు ఆదా చేశారు")
+                    .replace("on this checkout trial", "ఈ చెక్‌అవుట్ విచారణలో")
+                    .replace("Total Saved Jar", "మొత్తం ఆదా")
+                    .replace("impulse(s) beaten", "ఆవేశాలు జయించారు")
+                    .replace("impulses beaten", "ఆవేశాలు జయించారు")
+                    .replace("across", "మొత్తం")
+                    .replace("Weekly Cheat Passes remaining", "వారపు చీట్ పాస్‌లు మిగిలి ఉన్నాయి");
+            case "pa-IN" -> text
+                    .replace("PERJURY CAUGHT", "ਝੂਠ ਫੜਿਆ ਗਿਆ")
+                    .replace("45-Minute Craving Lock", "45 ਮਿੰਟ ਦਾ ਕਰੇਵਿੰਗ ਲਾਕ")
+                    .replace("Checkout Unlocked", "ਚੈੱਕਆਊਟ ਅਨਲਾਕ")
+                    .replace("Plea Deal Accepted", "ਪਲੀ ਡੀਲ ਮਨਜ਼ੂਰ")
+                    .replace("Checkout decision recorded", "ਚੈੱਕਆਊਟ ਫੈਸਲਾ ਦਰਜ ਹੋਇਆ")
+                    .replace("You saved", "ਤੁਸੀਂ ਬਚਾਏ")
+                    .replace("on this checkout trial", "ਇਸ ਚੈੱਕਆਊਟ ਟ੍ਰਾਇਲ ਵਿੱਚ")
+                    .replace("Total Saved Jar", "ਕੁੱਲ ਬਚਤ")
+                    .replace("impulse(s) beaten", "ਆਵੇਗ ਜਿੱਤੇ")
+                    .replace("impulses beaten", "ਆਵੇਗ ਜਿੱਤੇ")
+                    .replace("across", "ਕੁੱਲ")
+                    .replace("Weekly Cheat Passes remaining", "ਹਫਤਾਵਾਰੀ ਚੀਟ ਪਾਸ ਬਾਕੀ");
+            case "ml-IN" -> text
+                    .replace("PERJURY CAUGHT", "നുണ പിടിക്കപ്പെട്ടു")
+                    .replace("45-Minute Craving Lock", "45 മിനിറ്റ് ക്രേവിംഗ് ലോക്ക്")
+                    .replace("Checkout Unlocked", "ചെക്ക്ഔട്ട് അൺലോക്ക്")
+                    .replace("Plea Deal Accepted", "ഒത്തുതീർപ്പ് അംഗീകരിച്ചു")
+                    .replace("Checkout decision recorded", "ചെക്ക്ഔട്ട് തീരുമാനം രേഖപ്പെടുത്തി")
+                    .replace("You saved", "നിങ്ങൾ ലാഭിച്ചു")
+                    .replace("on this checkout trial", "ഈ ചെക്ക്ഔട്ട് വിചാരണയിൽ")
+                    .replace("Total Saved Jar", "ആകെ സമ്പാദ്യം")
+                    .replace("impulse(s) beaten", "പ്രേരണകൾ ജയിച്ചു")
+                    .replace("impulses beaten", "പ്രേരണകൾ ജയിച്ചു")
+                    .replace("across", "ആകെ")
+                    .replace("Weekly Cheat Passes remaining", "ആഴ്ചയിലെ ചീറ്റ് പാസ് ബാക്കി");
+            case "od-IN" -> text
+                    .replace("PERJURY CAUGHT", "ମିଛ ଧରାପଡ଼ିଲା")
+                    .replace("45-Minute Craving Lock", "45 ମିନିଟ୍ କ୍ରେଭିଂ ଲକ୍")
+                    .replace("Checkout Unlocked", "ଚେକ୍ଆଉଟ୍ ଅନ୍ଲକ୍")
+                    .replace("Plea Deal Accepted", "ପ୍ଲି ଡିଲ୍ ଗ୍ରହଣ କରାଗଲା")
+                    .replace("Checkout decision recorded", "ଚେକ୍ଆଉଟ୍ ନିଷ୍ପତ୍ତି ନথিଭୁକ୍ତ")
+                    .replace("You saved", "ଆପଣ ସଞ୍ଚୟ କଲେ")
+                    .replace("on this checkout trial", "ଏହି ଚେକ୍ଆଉଟ୍ ଟ୍ରାଏଲ୍‌ରେ")
+                    .replace("Total Saved Jar", "ମୋଟ ସଞ୍ଚୟ")
+                    .replace("impulse(s) beaten", "ଆବେଗ ଜିତିଛନ୍ତି")
+                    .replace("impulses beaten", "ଆବେଗ ଜିତିଛନ୍ତି")
+                    .replace("across", "ମୋଟ")
+                    .replace("Weekly Cheat Passes remaining", "ସାପ୍ତାହିକ ଚିଟ୍ ପାସ୍ ବାକି");
             default -> text;
         };
     }

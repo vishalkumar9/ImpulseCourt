@@ -426,12 +426,73 @@ public class CourtService {
         return String.format("%d-W%02d", today.get(wf.weekBasedYear()), today.get(wf.weekOfWeekBasedYear()));
     }
 
+    public record PersonaSpec(
+            String id,
+            String name,
+            String tagline,
+            String gender,
+            String defaultSpeaker
+    ) {}
+
+    public record VoiceLanguageSpec(
+            String code,
+            String name,
+            String nativeLabel,
+            String bulbulLanguageCode
+    ) {}
+
+    public List<PersonaSpec> listPersonas() {
+        return List.of(
+                new PersonaSpec("didi", "Forensic CA Didi", "Sharp rupee & receipt auditor", "Female",
+                        sarvamAiClient.resolvePrimarySpeakerForPersona(null, "didi")),
+                new PersonaSpec("dadaji", "Strict Dadaji", "Stern, blunt waste-free elder", "Male",
+                        sarvamAiClient.resolvePrimarySpeakerForPersona(null, "dadaji")),
+                new PersonaSpec("maa", "Indian Mom (Maa)", "Dramatic ghar-ka-khana guilt trip", "Female",
+                        sarvamAiClient.resolvePrimarySpeakerForPersona(null, "maa")),
+                new PersonaSpec("gymbro", "Gym & Macro Coach", "Roasts sugar spikes & low protein", "Male",
+                        sarvamAiClient.resolvePrimarySpeakerForPersona(null, "gymbro")),
+                new PersonaSpec("bestie", "Sarcastic Bestie", "Brutally honest broke-by-20th roast", "Neutral",
+                        sarvamAiClient.resolvePrimarySpeakerForPersona(null, "bestie")),
+                new PersonaSpec("coach", "Walk-Out Coach", "Calm HRV stress & step-reset guide", "Female",
+                        sarvamAiClient.resolvePrimarySpeakerForPersona(null, "coach"))
+        );
+    }
+
+    public List<VoiceLanguageSpec> listVoiceLanguages() {
+        return List.of(
+                new VoiceLanguageSpec("hi-IN", "Hinglish / Hindi", "हिन्दी / Hinglish", "hi-IN"),
+                new VoiceLanguageSpec("en-IN", "Indian English", "English (India)", "en-IN"),
+                new VoiceLanguageSpec("gu-IN", "Gujarati", "ગુજરાતી", "gu-IN"),
+                new VoiceLanguageSpec("ta-IN", "Tamil", "தமிழ்", "ta-IN"),
+                new VoiceLanguageSpec("kn-IN", "Kannada", "ಕನ್ನಡ", "kn-IN"),
+                new VoiceLanguageSpec("te-IN", "Telugu", "తెలుగు", "te-IN"),
+                new VoiceLanguageSpec("bn-IN", "Bengali", "বাংলা", "bn-IN"),
+                new VoiceLanguageSpec("pa-IN", "Punjabi", "ਪੰਜਾਬੀ", "pa-IN"),
+                new VoiceLanguageSpec("mr-IN", "Marathi", "मराठी", "mr-IN"),
+                new VoiceLanguageSpec("ml-IN", "Malayalam", "മലയാളം", "ml-IN"),
+                new VoiceLanguageSpec("od-IN", "Odia", "ଓଡ଼ିଆ", "od-IN"),
+                new VoiceLanguageSpec("mai-IN", "Maithili", "मैथिली", "hi-IN")
+        );
+    }
+
     public static String normalizePersona(String rawPersona) {
         if (rawPersona == null || rawPersona.isBlank()) {
             return "didi";
         }
         String p = rawPersona.trim().toLowerCase(Locale.ROOT);
-        if (p.contains("dadaji") || p.contains("mom") || p.contains("strict")) {
+        if (p.contains("maa") || p.contains("mom") || p.contains("mummy")
+                || p.contains("mother") || p.contains("amma") || p.contains("ammi")) {
+            return "maa";
+        }
+        if (p.contains("gymbro") || p.contains("gym") || p.contains("fitness")
+                || p.contains("macro") || p.contains("nutrition")) {
+            return "gymbro";
+        }
+        if (p.contains("bestie") || p.contains("friend") || p.contains("sarcastic")
+                || p.contains("yaar") || p.contains("bro")) {
+            return "bestie";
+        }
+        if (p.contains("dadaji") || p.contains("strict") || p.contains("grandpa") || p.contains("dada")) {
             return "dadaji";
         }
         if (p.contains("coach") || p.contains("walk")) {
@@ -443,6 +504,9 @@ public class CourtService {
     public static String describePersona(String persona) {
         return switch (normalizePersona(persona)) {
             case "dadaji" -> "Strict Indian Dadaji (elderly male grandfather) — blunt, witty, zero tolerance for wasted delivery fees and midnight junk; use warm stern grandfather male tone and grammar";
+            case "maa" -> "Loving-yet-dramatic Indian Mother (Maa) — warm emotional guilt-trip using affectionate feminine grammar (e.g. 'beta', 'ghar mein khana bana hai'), questioning outside oil, late-night digestion, and wasted rupees";
+            case "gymbro" -> "High-energy Indian Gym & Nutrition Coach (male tone) — upbeat fitness coach who calls out refined sugar spikes, junk calories, missing protein macros, sleep debt, and incomplete Fitbit step goals";
+            case "bestie" -> "Brutally honest, sarcastic Indian Best Friend — witty casual peer tone who teases midnight FOMO spending, being broke by the 20th of the month, and recycled excuses";
             case "coach" -> "Empathetic Walk-Out Coach — warm, calm, practical, science-backed focus on sleep, HRV stress, and fresh-air resets";
             default -> "Forensic CA Didi (sharp female Chartered Accountant older sister) — witty female Indian auditor using feminine Hindi/Marathi grammar (e.g. 'main bol rahi hoon', 'lock kar dungi') who quotes exact rupees, surge fees, and cross-app receipts";
         };
@@ -507,7 +571,15 @@ public class CourtService {
         }
         String trimmed = rawLanguageCode.trim();
         return switch (trimmed.toLowerCase(Locale.ROOT)) {
+            case "gu-in", "gu", "gujarati", "gujrati" -> "gu-IN";
+            case "ta-in", "ta", "tamil" -> "ta-IN";
+            case "kn-in", "kn", "kannada" -> "kn-IN";
+            case "te-in", "te", "telugu", "telgu" -> "te-IN";
+            case "bn-in", "bn", "bengali", "bangla" -> "bn-IN";
+            case "pa-in", "pa", "punjabi" -> "pa-IN";
             case "mr-in", "mr", "marathi" -> "mr-IN";
+            case "ml-in", "ml", "malayalam" -> "ml-IN";
+            case "od-in", "od", "or-in", "or", "odia", "oriya" -> "od-IN";
             case "mai-in", "mai", "maithili" -> "mai-IN";
             case "en-in", "en", "english" -> "en-IN";
             default -> "hi-IN";
@@ -516,7 +588,15 @@ public class CourtService {
 
     public static String describeLanguage(String languageCode) {
         return switch (normalizeLanguageCode(languageCode)) {
+            case "gu-IN" -> "Gujarati (gu-IN) in natural conversational Gujarati script (code-mixed with app terms like Swiggy, Zomato, Zepto, Fitbit, stress, seconds)";
+            case "ta-IN" -> "Tamil (ta-IN) in natural conversational Tamil script (code-mixed with app terms like Swiggy, Zomato, Zepto, Fitbit, stress, seconds)";
+            case "kn-IN" -> "Kannada (kn-IN) in natural conversational Kannada script (code-mixed with app terms like Swiggy, Zomato, Zepto, Fitbit, stress, seconds)";
+            case "te-IN" -> "Telugu (te-IN) in natural conversational Telugu script (code-mixed with app terms like Swiggy, Zomato, Zepto, Fitbit, stress, seconds)";
+            case "bn-IN" -> "Bengali (bn-IN) in natural conversational Bengali script (code-mixed with app terms like Swiggy, Zomato, Zepto, Fitbit, stress, seconds)";
+            case "pa-IN" -> "Punjabi (pa-IN) in natural conversational Gurmukhi script (code-mixed with app terms like Swiggy, Zomato, Zepto, Fitbit, stress, seconds)";
             case "mr-IN" -> "Marathi (mr-IN) in natural conversational Devanagari script (code-mixed with common English words like Swiggy, Fitbit, stress, seconds)";
+            case "ml-IN" -> "Malayalam (ml-IN) in natural conversational Malayalam script (code-mixed with app terms like Swiggy, Zomato, Zepto, Fitbit, stress, seconds)";
+            case "od-IN" -> "Odia (od-IN) in natural conversational Odia script (code-mixed with app terms like Swiggy, Zomato, Zepto, Fitbit, stress, seconds)";
             case "mai-IN" -> "Maithili (mai-IN) in authentic conversational Devanagari script (using genuine Maithili grammar like अहाँक, टकाक, अछि, नै, कोना, बताउ, code-mixed with app names like Swiggy, Fitbit, stress)";
             case "en-IN" -> "Crisp Indian English (en-IN)";
             default -> "Punchy Hinglish (hi-IN — natural Indian English + Hindi words in Roman script)";
@@ -525,10 +605,50 @@ public class CourtService {
 
     public static String buildLanguageStyleDirective(String languageCode) {
         return switch (normalizeLanguageCode(languageCode)) {
+            case "gu-IN" -> """
+                    Respond STRICTLY in natural, sharp, witty conversational Gujarati written in Gujarati script
+                    (you may keep app/tech terms like Swiggy, Zomato, Zepto, Fitbit, stress, seconds in English).
+                    Write spoken currency and time words naturally in Gujarati ('રૂપિયા', 'કલાક', 'સેકન્ડ') using ONLY the exact numbers from the current cart/Fitbit context.
+                    """;
+            case "ta-IN" -> """
+                    Respond STRICTLY in natural, sharp, witty conversational Tamil written in Tamil script
+                    (you may keep app/tech terms like Swiggy, Zomato, Zepto, Fitbit, stress, seconds in English).
+                    Write spoken currency and time words naturally in Tamil ('ரூபாய்', 'மணி நேரம்', 'வினாடிகள்') using ONLY the exact numbers from the current cart/Fitbit context.
+                    """;
+            case "kn-IN" -> """
+                    Respond STRICTLY in natural, sharp, witty conversational Kannada written in Kannada script
+                    (you may keep app/tech terms like Swiggy, Zomato, Zepto, Fitbit, stress, seconds in English).
+                    Write spoken currency and time words naturally in Kannada ('ರೂಪಾಯಿ', 'ಗಂಟೆ', 'ಸೆಕೆಂಡ್') using ONLY the exact numbers from the current cart/Fitbit context.
+                    """;
+            case "te-IN" -> """
+                    Respond STRICTLY in natural, sharp, witty conversational Telugu written in Telugu script
+                    (you may keep app/tech terms like Swiggy, Zomato, Zepto, Fitbit, stress, seconds in English).
+                    Write spoken currency and time words naturally in Telugu ('రూపాయలు', 'గంటలు', 'సెకన్లు') using ONLY the exact numbers from the current cart/Fitbit context.
+                    """;
+            case "bn-IN" -> """
+                    Respond STRICTLY in natural, sharp, witty conversational Bengali written in Bengali script
+                    (you may keep app/tech terms like Swiggy, Zomato, Zepto, Fitbit, stress, seconds in English).
+                    Write spoken currency and time words naturally in Bengali ('টাকা', 'ঘণ্টা', 'সেকেন্ড') using ONLY the exact numbers from the current cart/Fitbit context.
+                    """;
+            case "pa-IN" -> """
+                    Respond STRICTLY in natural, sharp, witty conversational Punjabi written in Gurmukhi script
+                    (you may keep app/tech terms like Swiggy, Zomato, Zepto, Fitbit, stress, seconds in English).
+                    Write spoken currency and time words naturally in Punjabi ('ਰੁਪਏ', 'ਘੰਟੇ', 'ਸਕਿੰਟ') using ONLY the exact numbers from the current cart/Fitbit context.
+                    """;
             case "mr-IN" -> """
                     Respond STRICTLY in natural, sharp, witty conversational Marathi written in Devanagari script
                     (you may keep app/tech terms like Swiggy, Zomato, Zepto, Fitbit, stress, seconds in English).
                     Write spoken currency and time words naturally in Marathi ('रुपये', 'तास', 'सेकंद') using ONLY the exact numbers from the current cart/Fitbit context.
+                    """;
+            case "ml-IN" -> """
+                    Respond STRICTLY in natural, sharp, witty conversational Malayalam written in Malayalam script
+                    (you may keep app/tech terms like Swiggy, Zomato, Zepto, Fitbit, stress, seconds in English).
+                    Write spoken currency and time words naturally in Malayalam ('രൂപ', 'മണിക്കൂർ', 'സെക്കൻഡ്') using ONLY the exact numbers from the current cart/Fitbit context.
+                    """;
+            case "od-IN" -> """
+                    Respond STRICTLY in natural, sharp, witty conversational Odia written in Odia script
+                    (you may keep app/tech terms like Swiggy, Zomato, Zepto, Fitbit, stress, seconds in English).
+                    Write spoken currency and time words naturally in Odia ('ଟଙ୍କା', 'ଘଣ୍ଟା', 'ସେକେଣ୍ଡ') using ONLY the exact numbers from the current cart/Fitbit context.
                     """;
             case "mai-IN" -> """
                     Respond STRICTLY in authentic, witty conversational Maithili written in Devanagari script
@@ -562,23 +682,71 @@ public class CourtService {
     ) {
         String firstItem = items.isEmpty() ? "cart" : items.get(0).name();
         String lang = normalizeLanguageCode(languageCode);
-        if ("mr-IN".equals(lang)) {
-            return String.format(
+        String personaTag = switch (persona) {
+            case "maa" -> "Maa";
+            case "gymbro" -> "Gym Coach";
+            case "bestie" -> "Bestie";
+            case "dadaji" -> "Dadaji";
+            case "coach" -> "Coach";
+            default -> "CA Didi";
+        };
+        return switch (lang) {
+            case "gu-IN" -> String.format(
+                    "[%s] %s વાગ્યે %s પર %d રૂપિયાનું %s? Fitbit પર stress %d/100 અને ઊંઘ ફક્ત %.1f કલાક છે—100 સેકન્ડમાં તમારો બચાવ સાબિત કરો!",
+                    personaTag, checkoutTime, appName, cartTotal, firstItem, fitbit.hrvStressScore(), fitbit.sleepHours()
+            );
+            case "ta-IN" -> String.format(
+                    "[%s] %s மணிக்கு %s-இல் %d ரூபாய்க்கு %s ஆர்டரா? Fitbit-இல் stress %d/100 மற்றும் தூக்கம் வெறும் %.1f மணி நேரம்—100 வினாடிகளில் உன் பக்கத்தை நிரூபி!",
+                    personaTag, checkoutTime, appName, cartTotal, firstItem, fitbit.hrvStressScore(), fitbit.sleepHours()
+            );
+            case "kn-IN" -> String.format(
+                    "[%s] %s ಕ್ಕೆ %s ನಲ್ಲಿ %d ರೂಪಾಯಿಯ %s ಆರ್ಡರ್? Fitbit ನಲ್ಲಿ stress %d/100 ಮತ್ತು ನಿದ್ರೆ ಕೇವಲ %.1f ಗಂಟೆ—100 ಸೆಕೆಂಡ್‌ಗಳಲ್ಲಿ ನಿನ್ನ ಕಾರಣ ಸಾಬೀತುಪಡಿಸು!",
+                    personaTag, checkoutTime, appName, cartTotal, firstItem, fitbit.hrvStressScore(), fitbit.sleepHours()
+            );
+            case "te-IN" -> String.format(
+                    "[%s] %s గంటలకు %s లో %d రూపాయల %s ఆర్డరా? Fitbit లో stress %d/100 మరియు నిద్ర కేవలం %.1f గంటలు—100 సెకన్లలో నీ కారణం నిరూపించు!",
+                    personaTag, checkoutTime, appName, cartTotal, firstItem, fitbit.hrvStressScore(), fitbit.sleepHours()
+            );
+            case "bn-IN" -> String.format(
+                    "[%s] %s টায় %s থেকে %d টাকার %s অর্ডার? Fitbit-এ stress %d/100 আর ঘুম মাত্র %.1f ঘণ্টা—100 সেকেন্ডে তোমার যুক্তি প্রমাণ করো!",
+                    personaTag, checkoutTime, appName, cartTotal, firstItem, fitbit.hrvStressScore(), fitbit.sleepHours()
+            );
+            case "pa-IN" -> String.format(
+                    "[%s] %s ਵਜੇ %s ਤੋਂ %d ਰੁਪਏ ਦਾ %s ਆਰਡਰ? Fitbit 'ਤੇ stress %d/100 ਤੇ ਨੀਂਦ ਸਿਰਫ਼ %.1f ਘੰਟੇ—100 ਸਕਿੰਟਾਂ ਵਿੱਚ ਆਪਣਾ ਕਾਰਨ ਸਾਬਤ ਕਰੋ!",
+                    personaTag, checkoutTime, appName, cartTotal, firstItem, fitbit.hrvStressScore(), fitbit.sleepHours()
+            );
+            case "mr-IN" -> String.format(
                     "ऑर्डर, ऑर्डर! %s वाजता %s वर %d रुपयांची %s ऑर्डर? Fitbit वर stress %d/100 आणि झोप फक्त %.1f तास आहे—100 सेकंदांत तुझा बचाव सिद्ध कर!",
                     checkoutTime, appName, cartTotal, firstItem, fitbit.hrvStressScore(), fitbit.sleepHours()
             );
-        }
-        if ("mai-IN".equals(lang)) {
-            return String.format(
+            case "ml-IN" -> String.format(
+                    "[%s] %s-ന് %s-ൽ നിന്ന് %d രൂപയുടെ %s ഓർഡറോ? Fitbit-ൽ stress %d/100 ഉം ഉറക്കം വെറും %.1f മണിക്കൂറും ആണ്—100 സെക്കൻഡിനുള്ളിൽ നിന്റെ കാരണം തെളിയിക്കൂ!",
+                    personaTag, checkoutTime, appName, cartTotal, firstItem, fitbit.hrvStressScore(), fitbit.sleepHours()
+            );
+            case "od-IN" -> String.format(
+                    "[%s] %s ସମୟରେ %s ରୁ %d ଟଙ୍କାର %s ଅର୍ଡର? Fitbit ରେ stress %d/100 ଆଉ ନିଦ ମାତ୍ର %.1f ଘଣ୍ଟା—100 ସେକେଣ୍ଡରେ ତୁମର କାରଣ ପ୍ରମାଣ କର!",
+                    personaTag, checkoutTime, appName, cartTotal, firstItem, fitbit.hrvStressScore(), fitbit.sleepHours()
+            );
+            case "mai-IN" -> String.format(
                     "ऑर्डर, ऑर्डर! %s बजे %s पर %d टकाक %s ऑर्डर? अहाँक Fitbit पर stress %d/100 आ नींद मात्र %.1f घंटा अछि—100 सेकंड मे अपन पक्ष साबित करू!",
                     checkoutTime, appName, cartTotal, firstItem, fitbit.hrvStressScore(), fitbit.sleepHours()
             );
-        }
-        if ("en-IN".equals(lang)) {
-            return switch (persona) {
+            case "en-IN" -> switch (persona) {
                 case "dadaji" -> String.format(
                         "Ordering %s for ₹%d on %s at %s?! Your Fitbit shows %.1fh sleep and %d/100 stress—check the kitchen first or defend this spend in 100 seconds!",
                         firstItem, cartTotal, appName, checkoutTime, fitbit.sleepHours(), fitbit.hrvStressScore()
+                );
+                case "maa" -> String.format(
+                        "Beta, %s for ₹%d on %s at %s?! I cooked food at home and you slept just %.1fh (stress %d/100)—explain this outside oil in 100 seconds!",
+                        firstItem, cartTotal, appName, checkoutTime, fitbit.sleepHours(), fitbit.hrvStressScore()
+                );
+                case "gymbro" -> String.format(
+                        "Bro, put the phone down! %s for ₹%d on %s at %s with %.1fh sleep and %d/100 stress? Justify the sugar spike and missing protein in 100 seconds!",
+                        firstItem, cartTotal, appName, checkoutTime, fitbit.sleepHours(), fitbit.hrvStressScore()
+                );
+                case "bestie" -> String.format(
+                        "Bestie, be serious—₹%d for %s on %s at %s when it is not even payday? With %d/100 stress and %.1fh sleep, defend this impulse in 100 seconds!",
+                        cartTotal, firstItem, appName, checkoutTime, fitbit.hrvStressScore(), fitbit.sleepHours()
                 );
                 case "coach" -> String.format(
                         "Pause for 100 seconds—your Fitbit shows %.1fh sleep and %d/100 HRV stress while checking out ₹%d on %s (%s). Tell me out loud: is this genuine hunger or fatigue?",
@@ -589,22 +757,34 @@ public class CourtService {
                         firstItem, cartTotal, appName, checkoutTime, fitbit.sleepHours(), fitbit.hrvStressScore()
                 );
             };
-        }
-        return switch (persona) {
-            case "dadaji" -> String.format(
-                    "%s baje %s se ₹%d ka %s?! Fitbit pe sirf %.1fh neend aur stress %d/100 dikh raha hai—ghar ka fridge check kiya ya seedha paisa phoonkna hai? 100 seconds mein jawab do!",
-                    checkoutTime, appName, cartTotal, firstItem, fitbit.sleepHours(), fitbit.hrvStressScore()
-            );
-            case "coach" -> String.format(
-                    "Pause for 100 seconds—your Fitbit shows %.1fh sleep and %d/100 HRV stress while checking out ₹%d on %s (%s). Tell me out loud: is this genuine hunger or fatigue?",
-                    fitbit.sleepHours(), fitbit.hrvStressScore(), cartTotal, appName, firstItem
-            );
-            default -> preset != null && items.equals(preset.items()) && cartTotal == preset.totalInr()
-                    ? preset.defaultProsecutorOpening()
-                    : String.format(
-                    "Order, order! %s pe %s baje ₹%d ka %s checkout? Fitbit stress %d/100 hai aur sleep sirf %.1fh—100 seconds hain, apna case prove karo!",
-                    appName, checkoutTime, cartTotal, firstItem, fitbit.hrvStressScore(), fitbit.sleepHours()
-            );
+            default -> switch (persona) {
+                case "dadaji" -> String.format(
+                        "%s baje %s se ₹%d ka %s?! Fitbit pe sirf %.1fh neend aur stress %d/100 dikh raha hai—ghar ka fridge check kiya ya seedha paisa phoonkna hai? 100 seconds mein jawab do!",
+                        checkoutTime, appName, cartTotal, firstItem, fitbit.sleepHours(), fitbit.hrvStressScore()
+                );
+                case "maa" -> String.format(
+                        "Haye beta, %s baje %s se ₹%d ka bahar ka %s?! Ghar mein khana rakha hai aur tumhari neend sirf %.1fh (stress %d/100)—100 seconds mein batao yeh kya zid hai!",
+                        checkoutTime, appName, cartTotal, firstItem, fitbit.sleepHours(), fitbit.hrvStressScore()
+                );
+                case "gymbro" -> String.format(
+                        "Bhai ruk ja! %s baje %s pe ₹%d ka %s? Neend %.1fh aur stress %d/100 hai—protein kahan hai aur is sugar spike ka kya plan hai? 100 seconds mein defend kar!",
+                        checkoutTime, appName, cartTotal, firstItem, fitbit.sleepHours(), fitbit.hrvStressScore()
+                );
+                case "bestie" -> String.format(
+                        "Yaar seriously? %s baje %s pe ₹%d ka %s aur mahine ki 20 tareekh bhi nahi aayi! Stress %d/100 aur neend %.1fh—100 seconds mein bol kya bahana hai?",
+                        checkoutTime, appName, cartTotal, firstItem, fitbit.hrvStressScore(), fitbit.sleepHours()
+                );
+                case "coach" -> String.format(
+                        "Pause for 100 seconds—your Fitbit shows %.1fh sleep and %d/100 HRV stress while checking out ₹%d on %s (%s). Tell me out loud: is this genuine hunger or fatigue?",
+                        fitbit.sleepHours(), fitbit.hrvStressScore(), cartTotal, appName, firstItem
+                );
+                default -> preset != null && items.equals(preset.items()) && cartTotal == preset.totalInr()
+                        ? preset.defaultProsecutorOpening()
+                        : String.format(
+                        "Order, order! %s pe %s baje ₹%d ka %s checkout? Fitbit stress %d/100 hai aur sleep sirf %.1fh—100 seconds hain, apna case prove karo!",
+                        appName, checkoutTime, cartTotal, firstItem, fitbit.hrvStressScore(), fitbit.sleepHours()
+                );
+            };
         };
     }
 

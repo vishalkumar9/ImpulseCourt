@@ -106,6 +106,7 @@ public class CourtCase {
     public String getAppName() { return appName; }
     public String getMerchantName() { return merchantName; }
     public int getCartTotalInr() { return cartTotalInr; }
+    public void setCartTotalInr(int cartTotalInr) { this.cartTotalInr = cartTotalInr; }
     public String getStatus() { return status; }
     public void setStatus(String status) { this.status = status; }
     public String getPrismCategory() { return prismCategory; }

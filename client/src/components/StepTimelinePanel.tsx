@@ -27,6 +27,7 @@ import type {
   PerjuryLayerResult,
   ScenarioPreset,
   SupportedLanguage,
+  TrimmedCartSummary,
 } from '../types';
 
 interface StepTimelinePanelProps {
@@ -34,6 +35,7 @@ interface StepTimelinePanelProps {
   isCustomScenario: boolean;
   intercept: InterceptResponse | null;
   defense: DefenseResponse | null;
+  trimmedCart?: TrimmedCartSummary | null;
   paidOrderAmount: number | null;
   guardrail: GuardrailSummary | null;
   recentCases: CourtCaseRecord[];
@@ -74,6 +76,7 @@ export function StepTimelinePanel({
   isCustomScenario,
   intercept,
   defense,
+  trimmedCart,
   paidOrderAmount,
   guardrail,
   recentCases,
@@ -158,9 +161,11 @@ export function StepTimelinePanel({
     {
       num: 1,
       title: 'Cart & Fitbit Context Ready',
-      subtitle: `${preset.appName} • ₹${preset.totalInr} (${preset.items.length} item${
-        preset.items.length === 1 ? '' : 's'
-      })`,
+      subtitle: trimmedCart
+        ? `${preset.appName} • ₹${trimmedCart.trimmedTotalInr} (trimmed from ₹${preset.totalInr})`
+        : `${preset.appName} • ₹${preset.totalInr} (${preset.items.length} item${
+            preset.items.length === 1 ? '' : 's'
+          })`,
       reached: true,
       done: Boolean(intercept) || paidOrderAmount !== null,
       icon: ShoppingBag,
@@ -308,8 +313,12 @@ export function StepTimelinePanel({
                           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                             <MetricMiniCard
                               label="Cart Total"
-                              value={`₹${preset.totalInr}`}
-                              sub={`Fees: ₹${preset.feesAndSurgeInr}`}
+                              value={`₹${trimmedCart ? trimmedCart.trimmedTotalInr : preset.totalInr}`}
+                              sub={
+                                trimmedCart
+                                  ? `Trimmed from ₹${preset.totalInr}`
+                                  : `Fees: ₹${preset.feesAndSurgeInr}`
+                              }
                             />
                             <MetricMiniCard
                               label="Fitbit Sleep"
@@ -474,6 +483,27 @@ export function StepTimelinePanel({
 
                           {defense ? (
                             <>
+                              {trimmedCart && (
+                                <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 flex items-center justify-between text-xs font-mono">
+                                  <span className="text-amber-900">
+                                    Trimmed Cart:{' '}
+                                    <span className="line-through text-slate-500">
+                                      ₹{preset.totalInr}
+                                    </span>{' '}
+                                    →{' '}
+                                    <strong className="text-emerald-700">
+                                      ₹{trimmedCart.trimmedTotalInr}
+                                    </strong>
+                                  </span>
+                                  <span className="text-emerald-700 font-bold">
+                                    Saved ₹
+                                    {Math.max(
+                                      trimmedCart.savedInr,
+                                      preset.totalInr - trimmedCart.trimmedTotalInr
+                                    )}
+                                  </span>
+                                </div>
+                              )}
                               <div className="flex items-center justify-between">
                                 <span className="font-bold text-slate-800 flex items-center gap-1.5">
                                   {defense.perjuryDetected ? (

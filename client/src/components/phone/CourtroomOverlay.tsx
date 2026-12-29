@@ -22,6 +22,7 @@ import type {
   GuardrailSummary,
   InterceptResponse,
   PersonaId,
+  TrimmedCartSummary,
   TtsResult,
 } from '../../types';
 import { playBase64Audio, stopJudgeAudio } from '../../utils/audio';
@@ -29,11 +30,14 @@ import { playBase64Audio, stopJudgeAudio } from '../../utils/audio';
 interface CourtroomOverlayProps {
   intercept: InterceptResponse;
   defense: DefenseResponse | null;
+  trimmedCart: TrimmedCartSummary | null;
   guardrail: GuardrailSummary | null;
   persona: PersonaId;
   openingPersona: PersonaId;
   defensePersona: PersonaId | null;
   languageCode: string;
+  unlockSecondsLeft: number | null;
+  isUnlockExpired: boolean;
   isSubmitting: boolean;
   onClose: () => void;
   onRestartTrial: () => void;
@@ -52,7 +56,13 @@ const QUICK_DEFENSE_CHIPS: Array<{ label: string; text: string }> = [
 function personaTitle(persona: PersonaId): string {
   switch (persona) {
     case 'dadaji':
-      return 'Strict Dadaji / Mom';
+      return 'Strict Dadaji';
+    case 'maa':
+      return 'Indian Mom (Maa)';
+    case 'gymbro':
+      return 'Gym & Macro Coach';
+    case 'bestie':
+      return 'Sarcastic Bestie';
     case 'coach':
       return 'Walk-Out Coach';
     default:
@@ -63,11 +73,14 @@ function personaTitle(persona: PersonaId): string {
 export function CourtroomOverlay({
   intercept,
   defense,
+  trimmedCart,
   guardrail,
   persona,
   openingPersona,
   defensePersona,
   languageCode,
+  unlockSecondsLeft,
+  isUnlockExpired,
   isSubmitting,
   onClose,
   onRestartTrial,
@@ -146,10 +159,16 @@ export function CourtroomOverlay({
   const impulsePct = walkResetCompleted ? 21 : rawImpulsePct;
 
   const isLowCravingUnder30 = impulsePct < 30;
-  const canProceedToPayment = isLowCravingUnder30 || Boolean(defense?.checkoutUnlocked);
-  const payableAmount = defense?.trimmedCart
+  const isCheckoutUnlocked = Boolean(defense?.checkoutUnlocked);
+  const canProceedToPayment =
+    (isLowCravingUnder30 && !isUnlockExpired) || (isCheckoutUnlocked && !isUnlockExpired);
+  const payableAmount = trimmedCart
+    ? trimmedCart.trimmedTotalInr
+    : defense?.trimmedCart
     ? defense.trimmedCart.trimmedTotalInr
     : intercept.cartTotalInr;
+  const activeUnlockTotal = defense?.unlockSeconds || 90;
+  const displayedUnlockSeconds = unlockSecondsLeft ?? activeUnlockTotal;
 
   const meterLabel = walkResetCompleted
     ? 'CRAVING DROPPED'
@@ -288,11 +307,25 @@ export function CourtroomOverlay({
     void onSubmitTextDefense(cleaned, false);
   };
 
-  // SVG countdown ring geometry
+  // SVG countdown ring geometry (switches to live 90s unlock countdown once checkout unlocks)
   const ringRadius = 17;
   const ringCircumference = 2 * Math.PI * ringRadius;
-  const ringRatio = secondsLeft / defenseWindow;
+  const isShowingUnlockRing = isCheckoutUnlocked;
+  const activeRingTotal = isShowingUnlockRing ? activeUnlockTotal : defenseWindow;
+  const activeRingSeconds = isShowingUnlockRing ? displayedUnlockSeconds : secondsLeft;
+  const ringRatio = activeRingTotal > 0 ? activeRingSeconds / activeRingTotal : 0;
   const ringDashOffset = ringCircumference * (1 - Math.max(0, Math.min(1, ringRatio)));
+  const ringStrokeColor = isShowingUnlockRing
+    ? activeRingSeconds <= 5
+      ? '#e11d48'
+      : activeRingSeconds <= 15
+      ? '#d97706'
+      : '#059669'
+    : secondsLeft <= 15
+    ? '#e11d48'
+    : secondsLeft <= 35
+    ? '#d97706'
+    : '#4f46e5';
 
   const meterColor =
     impulsePct < 30
@@ -338,22 +371,28 @@ export function CourtroomOverlay({
                 cy="21"
                 r={ringRadius}
                 fill="none"
-                stroke={secondsLeft <= 15 ? '#e11d48' : secondsLeft <= 35 ? '#d97706' : '#4f46e5'}
+                stroke={ringStrokeColor}
                 strokeWidth="3.2"
                 strokeLinecap="round"
                 strokeDasharray={ringCircumference}
                 strokeDashoffset={ringDashOffset}
-                className="transition-all duration-700"
+                className="transition-all duration-500"
               />
             </svg>
             <span className="absolute font-mono font-bold text-[10px] text-slate-800">
-              {secondsLeft}s
+              {activeRingSeconds}s
             </span>
           </div>
           <div className="min-w-0">
             <div className="text-xs font-extrabold uppercase tracking-wider text-slate-900 flex items-center gap-1.5">
               <Gavel className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
-              <span className="truncate">ImpulseCourt Trial</span>
+              <span className="truncate">
+                {isShowingUnlockRing
+                  ? isUnlockExpired
+                    ? 'Unlock Window Expired'
+                    : 'Checkout Unlocked'
+                  : 'ImpulseCourt Trial'}
+              </span>
             </div>
             <div className="text-[11px] text-slate-500 truncate">
               {intercept.appName} • ₹{payableAmount} • {intercept.caseId}
@@ -417,12 +456,31 @@ export function CourtroomOverlay({
               >
                 <span className="flex items-center gap-1.5">
                   <CheckCircle2 className="w-4 h-4 shrink-0" />
-                  {isLowCravingUnder30
-                    ? `Craving < 30% (${impulsePct}%) — Proceed & Pay ₹${payableAmount}`
-                    : `Checkout Unlocked — Pay ₹${payableAmount} Now`}
+                  {isCheckoutUnlocked
+                    ? `Checkout Unlocked (${displayedUnlockSeconds}s) — Pay ₹${payableAmount} Now`
+                    : `Craving < 30% (${impulsePct}%) — Proceed & Pay ₹${payableAmount}`}
                 </span>
                 <ArrowRight className="w-4 h-4 shrink-0" />
               </button>
+            </div>
+          )}
+
+          {isUnlockExpired && (
+            <div className="pt-1.5">
+              <div className="p-2 rounded-xl bg-rose-50 border border-rose-200 flex items-center justify-between gap-2 text-[11px] text-rose-800">
+                <span className="font-bold flex items-center gap-1.5">
+                  <Clock className="w-3.5 h-3.5 text-rose-600 shrink-0" />
+                  90s Unlock Window Expired — Checkout Re-Locked
+                </span>
+                <button
+                  type="button"
+                  onClick={onRestartTrial}
+                  className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold flex items-center gap-1 shrink-0 cursor-pointer"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  Restart Trial
+                </button>
+              </div>
             </div>
           )}
         </div>
@@ -500,6 +558,8 @@ export function CourtroomOverlay({
             dailyStepGoal={dailyStepGoal}
             requiredSteps={requiredWalkSteps}
             walkSteps={walkSteps}
+            unlockSecondsLeft={unlockSecondsLeft}
+            isUnlockExpired={isUnlockExpired}
             onChangeWalkSteps={setWalkSteps}
           />
         )}
@@ -652,6 +712,8 @@ function VerdictCard({
   dailyStepGoal,
   requiredSteps,
   walkSteps,
+  unlockSecondsLeft,
+  isUnlockExpired,
   onChangeWalkSteps,
 }: {
   defense: DefenseResponse;
@@ -660,8 +722,11 @@ function VerdictCard({
   dailyStepGoal: number;
   requiredSteps: number;
   walkSteps: number;
+  unlockSecondsLeft: number | null;
+  isUnlockExpired: boolean;
   onChangeWalkSteps: (steps: number) => void;
 }) {
+  const liveUnlockSecs = unlockSecondsLeft ?? defense.unlockSeconds;
   // Card 1: CRAVING_LOCK
   if (defense.verdictCode === 'CRAVING_LOCK') {
     return (
@@ -681,6 +746,21 @@ function VerdictCard({
         </div>
 
         <p className="text-[11px] text-rose-900/85 leading-relaxed">{defense.verdictSummary}</p>
+
+        {defense.trimmedCart && (
+          <div className="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-white border border-rose-200 text-[11px] font-mono">
+            <span className="text-slate-700">
+              Cart:{' '}
+              <span className="line-through text-slate-400">
+                ₹{defense.trimmedCart.originalTotalInr}
+              </span>{' '}
+              → <strong className="text-indigo-700">₹{defense.trimmedCart.trimmedTotalInr}</strong>
+            </span>
+            <span className="text-emerald-700 font-bold">
+              Saved ₹{defense.trimmedCart.savedInr}
+            </span>
+          </div>
+        )}
 
         <div className="flex flex-wrap gap-1.5 pt-0.5 text-[10px] font-mono">
           {defense.savedAmountInr > 0 && (
@@ -762,8 +842,14 @@ function VerdictCard({
             <Scissors className="w-4 h-4 text-amber-600 shrink-0" />
             <span>{defense.verdictTitle}</span>
           </div>
-          <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 font-bold shrink-0">
-            UNLOCKED {defense.unlockSeconds}s
+          <span
+            className={`font-mono text-[10px] px-1.5 py-0.5 rounded font-bold shrink-0 ${
+              isUnlockExpired
+                ? 'bg-rose-100 text-rose-800'
+                : 'bg-emerald-100 text-emerald-800'
+            }`}
+          >
+            {isUnlockExpired ? 'EXPIRED' : `UNLOCKED ${liveUnlockSecs}s`}
           </span>
         </div>
         <p className="text-[11px] text-amber-900/85 leading-relaxed">{defense.verdictSummary}</p>
@@ -806,8 +892,14 @@ function VerdictCard({
           )}
           <span>{defense.verdictTitle}</span>
         </div>
-        <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 font-bold shrink-0">
-          {defense.unlockSeconds}s OPEN
+        <span
+          className={`font-mono text-[10px] px-1.5 py-0.5 rounded font-bold shrink-0 ${
+            isUnlockExpired
+              ? 'bg-rose-100 text-rose-800'
+              : 'bg-emerald-100 text-emerald-800'
+          }`}
+        >
+          {isUnlockExpired ? 'EXPIRED' : `${liveUnlockSecs}s OPEN`}
         </span>
       </div>
       <p className="text-[11px] text-slate-700 leading-relaxed">{defense.verdictSummary}</p>

@@ -4,7 +4,9 @@ import com.impulsecourt.sarvam.SarvamAiClient;
 import com.impulsecourt.sarvam.SarvamModels.SttResult;
 import com.impulsecourt.sarvam.SarvamModels.TranslationResult;
 import com.impulsecourt.service.CourtService;
+import com.impulsecourt.service.CourtService.PersonaSpec;
 import com.impulsecourt.service.CourtService.TelemetrySummary;
+import com.impulsecourt.service.CourtService.VoiceLanguageSpec;
 import com.impulsecourt.service.MayuraTranslationService;
 import com.impulsecourt.service.MayuraTranslationService.SupportedLanguage;
 import com.impulsecourt.service.MayuraTranslationService.TranslateTextRequest;
@@ -77,6 +79,16 @@ public class SarvamController {
     @GetMapping("/sarvam/languages")
     public List<SupportedLanguage> listSupportedLanguages() {
         return mayuraTranslationService.listSupportedLanguages();
+    }
+
+    @GetMapping("/sarvam/personas")
+    public List<PersonaSpec> listPersonas() {
+        return courtService.listPersonas();
+    }
+
+    @GetMapping("/sarvam/voice-languages")
+    public List<VoiceLanguageSpec> listVoiceLanguages() {
+        return courtService.listVoiceLanguages();
     }
 
     @GetMapping("/telemetry")
