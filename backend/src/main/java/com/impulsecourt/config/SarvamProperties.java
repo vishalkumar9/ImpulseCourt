@@ -54,6 +54,9 @@ public record SarvamProperties(
             String didiSpeaker,
             String dadajiSpeaker,
             String coachSpeaker,
+            String maaSpeaker,
+            String gymbroSpeaker,
+            String bestieSpeaker,
             double pace,
             int sampleRate
     ) {
@@ -67,6 +70,18 @@ public record SarvamProperties(
 
         public String effectiveCoachSpeaker() {
             return (coachSpeaker != null && !coachSpeaker.isBlank()) ? coachSpeaker.trim() : "roopa_hi_companion";
+        }
+
+        public String effectiveMaaSpeaker() {
+            return (maaSpeaker != null && !maaSpeaker.isBlank()) ? maaSpeaker.trim() : "ishita_hi_devotional";
+        }
+
+        public String effectiveGymbroSpeaker() {
+            return (gymbroSpeaker != null && !gymbroSpeaker.isBlank()) ? gymbroSpeaker.trim() : "rohan_en_recovery";
+        }
+
+        public String effectiveBestieSpeaker() {
+            return (bestieSpeaker != null && !bestieSpeaker.isBlank()) ? bestieSpeaker.trim() : "sunny_en_social";
         }
     }
 

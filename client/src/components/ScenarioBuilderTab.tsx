@@ -1,10 +1,12 @@
 import { useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
   ArrowRight,
   Camera,
   CheckCircle2,
   Loader2,
+  Minus,
   Plus,
   Receipt,
   Sliders,
@@ -86,8 +88,8 @@ const HEALTHY_ESSENTIAL_TAGS = new Set([
   'healthy-meal',
 ]);
 
-function itemBadgeInfo(tag: string): { label: string; classes: string } {
-  const lower = tag.toLowerCase();
+function itemBadgeInfo(tag?: string): { label: string; classes: string } {
+  const lower = (tag ?? '').toLowerCase();
   if (IMPULSE_COMFORT_TAGS.has(lower)) {
     return {
       label: 'Impulse / Comfort Add-on',
@@ -161,6 +163,7 @@ export function ScenarioBuilderTab({
     if (!file) return;
     setIsScanningVision(true);
     setVisionError(null);
+    setVisionResult(null);
     try {
       const parsed = await parseCartScreenshot(file, {
         language: 'en-IN',
@@ -169,18 +172,19 @@ export function ScenarioBuilderTab({
         stepsToday,
       });
       setVisionResult(parsed);
-      const parsedApp = parsed.detectedAppName.toLowerCase().includes('zomato')
+      const detectedApp = (parsed.detectedAppName ?? '').toLowerCase();
+      const parsedApp = detectedApp.includes('zomato')
         ? 'Zomato'
-        : parsed.detectedAppName.toLowerCase().includes('zepto') ||
-          parsed.detectedAppName.toLowerCase().includes('blinkit')
+        : detectedApp.includes('zepto') || detectedApp.includes('blinkit')
         ? 'Zepto'
         : 'Swiggy';
       setAppName(parsedApp);
-      setMerchantName(parsed.merchantName);
-      setCheckoutTimeLabel(parsed.checkoutTimeLabel);
-      setFeesAndSurgeInr(parsed.feesAndSurgeInr);
-      setItems(parsed.items);
-      onApplyCustomScenario(parsed.scenario);
+      setMerchantName(parsed.merchantName ?? '');
+      setCheckoutTimeLabel(parsed.checkoutTimeLabel ?? '');
+      setFeesAndSurgeInr(typeof parsed.feesAndSurgeInr === 'number' ? parsed.feesAndSurgeInr : 0);
+      if (Array.isArray(parsed.items) && parsed.items.length > 0) {
+        setItems(parsed.items);
+      }
     } catch (err) {
       setVisionError(err instanceof Error ? err.message : 'Sarvam Vision OCR failed');
     } finally {
@@ -209,6 +213,19 @@ export function ScenarioBuilderTab({
   const handleRemoveItem = (idx: number) => {
     if (items.length <= 1) return;
     setItems((prev) => prev.filter((_, i) => i !== idx));
+  };
+
+  const handleAdjustItemQuantity = (idx: number, delta: number) => {
+    setItems((prev) =>
+      prev.map((item, i) => {
+        if (i !== idx) return item;
+        const currentQty = Math.max(1, item.quantity);
+        const nextQty = Math.max(1, currentQty + delta);
+        if (nextQty === currentQty) return item;
+        const nextPrice = Math.max(1, Math.round((item.priceInr * nextQty) / currentQty));
+        return { ...item, quantity: nextQty, priceInr: nextPrice };
+      })
+    );
   };
 
   const loadLowCravingSample = () => {
@@ -435,25 +452,88 @@ export function ScenarioBuilderTab({
           </div>
 
           {visionError && (
-            <div className="p-2 rounded-lg bg-rose-50 border border-rose-200 text-[11px] text-rose-700">
-              {visionError}
+            <div className="p-3 rounded-xl bg-rose-50 border border-rose-300 text-[11px] text-rose-800 flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+              <div className="space-y-0.5 min-w-0">
+                <div className="font-bold text-rose-900">
+                  Sarvam Vision OCR failed (no dummy data substituted)
+                </div>
+                <div className="whitespace-pre-wrap break-words font-mono text-[10px]">
+                  {visionError}
+                </div>
+              </div>
             </div>
           )}
 
-          {visionResult && (
-            <div className="p-2.5 rounded-xl bg-white border border-indigo-200 flex flex-wrap items-center justify-between gap-2 text-[11px]">
-              <span className="text-slate-700">
-                <strong className="text-indigo-700">Vision Parsed:</strong>{' '}
-                {visionResult.detectedAppName} • {visionResult.merchantName} (
-                {visionResult.items.length} items, ₹{visionResult.totalInr},{' '}
-                {visionResult.lazinessTaxPercent}% fees)
-              </span>
-              <span className="font-mono text-[10px] px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200">
-                {visionResult.vision.model} • {visionResult.vision.executionMode} (
-                {visionResult.vision.latencyMs}ms)
-              </span>
-            </div>
-          )}
+          {visionResult && (() => {
+            const visionInfo = visionResult.vision;
+            const visionMode = visionInfo?.executionMode ?? 'FALLBACK';
+            const visionStatus = visionInfo?.jobStatus ?? visionInfo?.status ?? '';
+            const parsedItems = Array.isArray(visionResult.items) ? visionResult.items : [];
+            return (
+              <div className="space-y-2">
+                {visionMode === 'FALLBACK' && (
+                  <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-300 text-[11px] text-amber-900 flex items-start gap-2">
+                    <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                    <div className="space-y-0.5">
+                      <div className="font-bold">
+                        Live Sarvam Vision OCR was not used (showing fallback sample data)
+                      </div>
+                      <div className="text-amber-800/90">
+                        {visionStatus.toLowerCase().startsWith('fallback:')
+                          ? visionStatus
+                          : 'SARVAM_API_KEY is unset or live mode is disabled, so offline demo fallback OCR was returned.'}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                <div className="p-3 rounded-xl bg-white border border-indigo-200 space-y-2 text-[11px]">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-slate-700">
+                      <strong className="text-indigo-700">Vision Parsed:</strong>{' '}
+                      {visionResult.detectedAppName ?? 'Unknown'} •{' '}
+                      {visionResult.merchantName ?? 'Unknown'} ({parsedItems.length} item
+                      {parsedItems.length === 1 ? '' : 's'}, ₹{visionResult.itemSubtotalInr ?? 0} +
+                      ₹{visionResult.feesAndSurgeInr ?? 0} fees ={' '}
+                      <strong>₹{visionResult.totalInr ?? 0}</strong>,{' '}
+                      {visionResult.lazinessTaxPercent ?? 0}% fees)
+                    </span>
+                    <span
+                      className={`font-mono text-[10px] px-2 py-0.5 rounded border ${
+                        visionMode === 'LIVE'
+                          ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                          : 'bg-amber-50 text-amber-800 border-amber-200'
+                      }`}
+                    >
+                      {visionInfo?.model ?? 'sarvam-vision'} • {visionMode} (
+                      {visionInfo?.latencyMs ?? 0}ms)
+                    </span>
+                  </div>
+
+                  <details className="rounded-lg bg-slate-50 border border-slate-200 px-2.5 py-1.5">
+                    <summary className="cursor-pointer font-semibold text-slate-600 select-none">
+                      View raw extracted OCR text
+                    </summary>
+                    <pre className="mt-1.5 max-h-40 overflow-auto whitespace-pre-wrap font-mono text-[10px] text-slate-700">
+                      {visionInfo?.extractedText || '(empty)'}
+                    </pre>
+                  </details>
+
+                  <div className="flex justify-end pt-0.5">
+                    <button
+                      type="button"
+                      onClick={handleApplyCustom}
+                      className="px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-[11px] flex items-center gap-1.5 transition cursor-pointer"
+                    >
+                      <span>Load Parsed Cart into Simulator</span>
+                      <ArrowRight className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
         </div>
 
         {/* 1. App, Merchant, Checkout Time & Fees */}
@@ -514,7 +594,7 @@ export function ScenarioBuilderTab({
                 name="feesAndSurgeInr"
                 type="number"
                 min={0}
-                max={500}
+                max={2000}
                 value={feesAndSurgeInr}
                 onChange={(e) => setFeesAndSurgeInr(Math.max(0, Number(e.target.value) || 0))}
                 className="w-20 px-2 py-1 rounded-lg border border-slate-300 bg-white font-mono text-slate-900"
@@ -531,12 +611,39 @@ export function ScenarioBuilderTab({
                   className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-white border border-slate-200"
                 >
                   <div className="min-w-0">
-                    <span className="font-semibold text-slate-800">{item.name}</span>{' '}
+                    <span className="font-semibold text-slate-800">
+                      {item.name}
+                      {item.quantity > 1 && (
+                        <span className="ml-1 text-indigo-700 font-mono">×{item.quantity}</span>
+                      )}
+                    </span>{' '}
                     <span className={`text-[10px] px-1.5 py-0.5 rounded ml-1 ${badge.classes}`}>
                       {badge.label}
                     </span>
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
+                    <div className="inline-flex items-center rounded-lg border border-slate-200 bg-slate-50">
+                      <button
+                        type="button"
+                        disabled={item.quantity <= 1}
+                        onClick={() => handleAdjustItemQuantity(idx, -1)}
+                        aria-label={`Decrease quantity of ${item.name}`}
+                        className="p-1 text-slate-600 hover:text-indigo-700 disabled:opacity-30 cursor-pointer"
+                      >
+                        <Minus className="w-3 h-3" />
+                      </button>
+                      <span className="px-1.5 font-mono text-[11px] font-bold text-slate-800">
+                        {item.quantity}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => handleAdjustItemQuantity(idx, 1)}
+                        aria-label={`Increase quantity of ${item.name}`}
+                        className="p-1 text-slate-600 hover:text-indigo-700 cursor-pointer"
+                      >
+                        <Plus className="w-3 h-3" />
+                      </button>
+                    </div>
                     <span className="font-mono font-bold text-slate-900">₹{item.priceInr}</span>
                     <button
                       type="button"

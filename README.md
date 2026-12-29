@@ -8,12 +8,12 @@ All 6 Sarvam AI integrations live in [`SarvamAiClient.java`](backend/src/main/ja
 
 | Product | Model | Endpoint | Purpose |
 |---|---|---|---|
-| **Saaras v4** | `saaras:v4` (`mode="codemix"`) | `POST https://api.sarvam.ai/speech-to-text` | Hinglish & Indian-English voice transcription |
+| **Saaras v4** | `saaras:v4` (`mode="codemix"`) | `POST https://api.sarvam.ai/speech-to-text` | Voice transcription across 12 Indian languages (Hinglish, Gujarati, Tamil, Kannada, Telugu, Bengali, Punjabi, Marathi, Malayalam, Odia, Maithili, English) |
 | **Sarvam Prism** | `sarvam-prism` | `POST https://api.sarvam.ai/v2/systemone` | Calibrated `choice`, `score`, and `noul` impulse risk scoring |
-| **Sarvam 105B Conversations** | `sarvam-105b-conversations` | `POST https://api.sarvam.ai/v2/chat/completions` | Multilingual courtroom prosecutor dialogue |
-| **Bulbul v4 Flash** | `bulbul:v4-flash` | `POST https://api.sarvam.ai/text-to-speech` | Expressive prosecutor voice synthesis |
+| **Sarvam 105B Conversations** | `sarvam-105b-conversations` | `POST https://api.sarvam.ai/v2/chat/completions` | Multilingual courtroom dialogue for 6 distinct personas across 12 Indian languages |
+| **Bulbul v4 Flash** | `bulbul:v4-flash` | `POST https://api.sarvam.ai/text-to-speech` | Expressive TTS voices for 6 personas (CA Didi, Strict Dadaji, Indian Mom, Gym & Macro Coach, Sarcastic Bestie, Walk-Out Coach) across 12 Indian languages |
 | **Sarvam Vision** | `sarvam-vision` | `POST https://api.sarvam.ai/doc-ai/v1/job/parse` | Real Swiggy/Zomato/Zepto/Amazon cart screenshot OCR & structured item/fee parsing |
-| **Mayura v1** | `mayura:v1` | `POST https://api.sarvam.ai/translate` | Vernacular verdict & savings localization (Hinglish, Hindi `hi-IN`, Tamil `ta-IN`, Marathi `mr-IN`, Kannada `kn-IN`, Bengali `bn-IN`) |
+| **Mayura v1** | `mayura:v1` | `POST https://api.sarvam.ai/translate` | Vernacular verdict & savings localization across 11 Indian languages |
 
 ## Quickstart (Local Dev)
 

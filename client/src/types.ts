@@ -1,5 +1,5 @@
 export type ExecutionMode = 'LIVE' | 'CACHE' | 'FALLBACK';
-export type PersonaId = 'didi' | 'dadaji' | 'coach';
+export type PersonaId = 'didi' | 'dadaji' | 'coach' | 'maa' | 'gymbro' | 'bestie';
 export type PhoneTab = 'Swiggy' | 'Zomato' | 'Zepto' | 'Fitbit';
 
 export interface CartItem {
@@ -322,7 +322,8 @@ export interface LocalizedVerdictResponse {
 
 export interface VisionParseResult {
   jobId: string;
-  status: string;
+  jobStatus: string;
+  status?: string;
   extractedText: string;
   pagesProcessed: number;
   pollAttempts: number;

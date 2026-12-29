@@ -49,8 +49,8 @@ const SLIDES: IntroSlide[] = [
       'Sarvam Prism scores emotional craving in milliseconds while an expressive AI Prosecutor challenges you in 100 seconds.',
     highlights: [
       'Sarvam Prism Craving Meter: <30% Low Craving unlocks instant payment right away',
-      'Saaras v4 transcribes spoken Hinglish codemix excuses from your mic',
-      'Sarvam 105B + Bulbul v4 Flash responds in witty CA Didi, Dadaji, or Coach voice',
+      'Saaras v4 transcribes voice excuses across 12 Indian languages (Hinglish, Gujarati, Tamil, Kannada, Telugu, Bengali, Punjabi & more)',
+      'Sarvam 105B + Bulbul v4 Flash responds as 6 AI Personas: CA Didi, Strict Dadaji, Indian Mom, Gym Coach, Sarcastic Bestie & Walk-Out Coach',
     ],
   },
   {

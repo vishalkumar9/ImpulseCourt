@@ -36,6 +36,7 @@ import type {
   PersonaId,
   PhoneTab,
   ScenarioPreset,
+  TrimmedCartSummary,
 } from './types';
 import { stopJudgeAudio } from './utils/audio';
 
@@ -70,6 +71,26 @@ export default function App() {
   const [defensePersona, setDefensePersona] = useState<PersonaId | null>(null);
   const [liveFitbitOverride, setLiveFitbitOverride] = useState<FitbitSnapshot | null>(null);
   const [paidOrderAmount, setPaidOrderAmount] = useState<number | null>(null);
+  const [unlockExpiresAt, setUnlockExpiresAt] = useState<number | null>(null);
+  const [unlockSecondsLeft, setUnlockSecondsLeft] = useState<number | null>(null);
+  const [effectiveTrimmedCart, setEffectiveTrimmedCart] = useState<TrimmedCartSummary | null>(null);
+
+  const startUnlockTimer = useCallback((seconds: number) => {
+    const duration = seconds > 0 ? seconds : 90;
+    setUnlockExpiresAt(Date.now() + duration * 1000);
+    setUnlockSecondsLeft(duration);
+  }, []);
+
+  useEffect(() => {
+    if (unlockExpiresAt === null || paidOrderAmount !== null) return;
+    const tick = () => {
+      const remaining = Math.max(0, Math.ceil((unlockExpiresAt - Date.now()) / 1000));
+      setUnlockSecondsLeft(remaining);
+    };
+    tick();
+    const id = window.setInterval(tick, 500);
+    return () => window.clearInterval(id);
+  }, [unlockExpiresAt, paidOrderAmount]);
 
   const [loadingBoot, setLoadingBoot] = useState(true);
   const [isIntercepting, setIsIntercepting] = useState(false);
@@ -134,6 +155,9 @@ export default function App() {
     setDefensePersona(null);
     setLiveFitbitOverride(null);
     setPaidOrderAmount(null);
+    setUnlockExpiresAt(null);
+    setUnlockSecondsLeft(null);
+    setEffectiveTrimmedCart(null);
     setErrorBanner(null);
   };
 
@@ -174,6 +198,9 @@ export default function App() {
     setDefensePersona(null);
     setLiveFitbitOverride(null);
     setPaidOrderAmount(null);
+    setUnlockExpiresAt(null);
+    setUnlockSecondsLeft(null);
+    setEffectiveTrimmedCart(null);
 
     const requestPersona = persona;
     try {
@@ -233,6 +260,21 @@ export default function App() {
       });
       setDefensePersona(requestPersona);
       setActiveDefense(result);
+      if (result.trimmedCart) {
+        const trimmed = result.trimmedCart;
+        setEffectiveTrimmedCart(trimmed);
+        setActiveIntercept((prev) =>
+          prev && prev.caseId === result.caseId
+            ? { ...prev, cartTotalInr: trimmed.trimmedTotalInr, items: trimmed.keptItems }
+            : prev
+        );
+      }
+      if (result.checkoutUnlocked) {
+        startUnlockTimer(result.unlockSeconds || 90);
+      } else {
+        setUnlockExpiresAt(null);
+        setUnlockSecondsLeft(null);
+      }
       setGuardrail(result.guardrailState);
       void refreshDocketAndGuardrail();
     } catch (err) {
@@ -262,6 +304,21 @@ export default function App() {
       });
       setDefensePersona(requestPersona);
       setActiveDefense(result);
+      if (result.trimmedCart) {
+        const trimmed = result.trimmedCart;
+        setEffectiveTrimmedCart(trimmed);
+        setActiveIntercept((prev) =>
+          prev && prev.caseId === result.caseId
+            ? { ...prev, cartTotalInr: trimmed.trimmedTotalInr, items: trimmed.keptItems }
+            : prev
+        );
+      }
+      if (result.checkoutUnlocked) {
+        startUnlockTimer(result.unlockSeconds || 90);
+      } else {
+        setUnlockExpiresAt(null);
+        setUnlockSecondsLeft(null);
+      }
       setGuardrail(result.guardrailState);
       void refreshDocketAndGuardrail();
     } catch (err) {
@@ -273,6 +330,8 @@ export default function App() {
 
   const handleCompletePayment = async (amountInr: number) => {
     stopJudgeAudio();
+    setUnlockExpiresAt(null);
+    setUnlockSecondsLeft(null);
     setIsOverlayOpen(false);
     setPaidOrderAmount(amountInr);
     if (activeIntercept) {
@@ -294,6 +353,7 @@ export default function App() {
         languageCode,
       });
       if (res.walkCompleted && res.checkoutUnlocked) {
+        startUnlockTimer(res.unlockSeconds || 90);
         setGuardrail(res.guardrailState);
         setDefensePersona(requestPersona);
         setActiveIntercept((prev) => {
@@ -379,6 +439,8 @@ export default function App() {
 
   const passesLeft = guardrail?.weeklyCheatPassesRemaining ?? 1;
   const passLimit = guardrail?.weeklyCheatPassLimit ?? 1;
+  const isUnlockExpired = Boolean(activeDefense?.checkoutUnlocked) && unlockSecondsLeft === 0;
+  const isCheckoutUnlockedNow = Boolean(activeDefense?.checkoutUnlocked) && !isUnlockExpired;
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 px-3 py-4 sm:px-6 sm:py-6">
@@ -447,6 +509,9 @@ export default function App() {
             >
               <option value="didi">CA Didi</option>
               <option value="dadaji">Strict Dadaji</option>
+              <option value="maa">Indian Mom (Maa)</option>
+              <option value="gymbro">Gym &amp; Macro Coach</option>
+              <option value="bestie">Sarcastic Bestie</option>
               <option value="coach">Walk-Out Coach</option>
             </select>
 
@@ -458,10 +523,18 @@ export default function App() {
               onChange={(e) => setLanguageCode(e.target.value)}
               className="text-xs rounded-xl px-2.5 py-2 bg-slate-50 border border-slate-200 text-slate-800 focus:outline-none focus:border-indigo-500"
             >
-              <option value="hi-IN">Hinglish (hi-IN)</option>
+              <option value="hi-IN">Hinglish / Hindi (hi-IN)</option>
               <option value="en-IN">Indian English (en-IN)</option>
-              <option value="mai-IN">Maithili (mai-IN)</option>
-              <option value="mr-IN">Marathi (mr-IN)</option>
+              <option value="gu-IN">Gujarati • ગુજરાતી (gu-IN)</option>
+              <option value="ta-IN">Tamil • தமிழ் (ta-IN)</option>
+              <option value="kn-IN">Kannada • ಕನ್ನಡ (kn-IN)</option>
+              <option value="te-IN">Telugu • తెలుగు (te-IN)</option>
+              <option value="bn-IN">Bengali • বাংলা (bn-IN)</option>
+              <option value="pa-IN">Punjabi • ਪੰਜਾਬੀ (pa-IN)</option>
+              <option value="mr-IN">Marathi • मराठी (mr-IN)</option>
+              <option value="ml-IN">Malayalam • മലയാളം (ml-IN)</option>
+              <option value="od-IN">Odia • ଓଡ଼ିଆ (od-IN)</option>
+              <option value="mai-IN">Maithili • मैथिली (mai-IN)</option>
             </select>
 
             <button
@@ -573,11 +646,14 @@ export default function App() {
                     <CourtroomOverlay
                       intercept={activeIntercept}
                       defense={activeDefense}
+                      trimmedCart={effectiveTrimmedCart}
                       guardrail={guardrail}
                       persona={persona}
                       openingPersona={openingPersona}
                       defensePersona={defensePersona}
                       languageCode={languageCode}
+                      unlockSecondsLeft={unlockSecondsLeft}
+                      isUnlockExpired={isUnlockExpired}
                       isSubmitting={isDefending}
                       onClose={() => setIsOverlayOpen(false)}
                       onRestartTrial={() => void handleTriggerIntercept()}
@@ -603,8 +679,10 @@ export default function App() {
                 ) : (
                   <MockDeliveryApp
                     preset={activePreset}
-                    trimmedCart={activeDefense?.trimmedCart ?? null}
-                    checkoutUnlocked={Boolean(activeDefense?.checkoutUnlocked)}
+                    trimmedCart={effectiveTrimmedCart}
+                    checkoutUnlocked={isCheckoutUnlockedNow}
+                    unlockSecondsLeft={unlockSecondsLeft}
+                    isUnlockExpired={isUnlockExpired}
                     paidOrderAmount={paidOrderAmount}
                     isIntercepting={isIntercepting}
                     onProceedToPay={() => void handleTriggerIntercept()}
@@ -622,6 +700,7 @@ export default function App() {
                 isCustomScenario={isCustomActive}
                 intercept={activeIntercept}
                 defense={activeDefense}
+                trimmedCart={effectiveTrimmedCart}
                 paidOrderAmount={paidOrderAmount}
                 guardrail={guardrail}
                 recentCases={recentCases}

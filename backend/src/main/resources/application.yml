@@ -47,6 +47,9 @@ sarvam:
     didi-speaker: ${SARVAM_TTS_SPEAKER_DIDI:aparna_hi_customer}
     dadaji-speaker: ${SARVAM_TTS_SPEAKER_DADAJI:shubh_enhi_ads}
     coach-speaker: ${SARVAM_TTS_SPEAKER_COACH:roopa_hi_companion}
+    maa-speaker: ${SARVAM_TTS_SPEAKER_MAA:ishita_hi_devotional}
+    gymbro-speaker: ${SARVAM_TTS_SPEAKER_GYMBRO:rohan_en_recovery}
+    bestie-speaker: ${SARVAM_TTS_SPEAKER_BESTIE:sunny_en_social}
     pace: 1.05
     sample-rate: 22050
   vision:

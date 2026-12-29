@@ -1,6 +1,7 @@
 package com.impulsecourt.controller;
 
 import com.impulsecourt.sarvam.RateLimitExceededException;
+import com.impulsecourt.sarvam.SarvamUpstreamException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
@@ -55,6 +56,13 @@ public class GlobalExceptionHandler {
     public ResponseEntity<ApiError> handleMissingParam(MissingServletRequestParameterException ex) {
         return ResponseEntity.status(HttpStatus.BAD_REQUEST)
                 .body(new ApiError(400, "BAD_REQUEST", "Missing required parameter: " + ex.getParameterName(), Instant.now()));
+    }
+
+    @ExceptionHandler(SarvamUpstreamException.class)
+    public ResponseEntity<ApiError> handleSarvamUpstream(SarvamUpstreamException ex) {
+        log.warn("Sarvam upstream failure: {}", ex.getMessage());
+        return ResponseEntity.status(HttpStatus.BAD_GATEWAY)
+                .body(new ApiError(502, "BAD_GATEWAY", ex.getMessage(), Instant.now()));
     }
 
     @ExceptionHandler(MaxUploadSizeExceededException.class)

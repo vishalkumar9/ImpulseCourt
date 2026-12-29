@@ -14,6 +14,8 @@ interface MockDeliveryAppProps {
   preset: ScenarioPreset;
   trimmedCart: TrimmedCartSummary | null;
   checkoutUnlocked: boolean;
+  unlockSecondsLeft: number | null;
+  isUnlockExpired: boolean;
   paidOrderAmount: number | null;
   isIntercepting: boolean;
   onProceedToPay: () => void;
@@ -65,6 +67,8 @@ export function MockDeliveryApp({
   preset,
   trimmedCart,
   checkoutUnlocked,
+  unlockSecondsLeft,
+  isUnlockExpired,
   paidOrderAmount,
   isIntercepting,
   onProceedToPay,
@@ -77,7 +81,18 @@ export function MockDeliveryApp({
       ? Math.round((preset.feesAndSurgeInr / preset.itemSubtotalInr) * 100)
       : 0;
   const hasPadding = preset.items.some(isPaddingItem);
-  const removedNames = new Set(trimmedCart?.removedItems.map((i) => i.name) ?? []);
+  const keptByName = new Map<string, CartItem>();
+  if (trimmedCart) {
+    for (const k of trimmedCart.keptItems) {
+      keptByName.set(k.name.trim().toLowerCase(), k);
+    }
+  }
+  const keptSubtotal = trimmedCart
+    ? trimmedCart.keptItems.reduce((sum, item) => sum + item.priceInr, 0)
+    : preset.itemSubtotalInr;
+  const totalSavedFromOriginal = trimmedCart
+    ? Math.max(trimmedCart.savedInr, preset.totalInr - trimmedCart.trimmedTotalInr)
+    : 0;
   const displayedTotal = trimmedCart ? trimmedCart.trimmedTotalInr : preset.totalInr;
 
   // Order Confirmed Screen (shown after clicking Proceed & Pay when <30% Craving or Unlocked)
@@ -100,9 +115,9 @@ export function MockDeliveryApp({
           </p>
         </div>
 
-        {trimmedCart && trimmedCart.savedInr > 0 && (
+        {trimmedCart && totalSavedFromOriginal > 0 && (
           <div className="px-3.5 py-2 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-800 font-semibold">
-            Plea Deal saved you ₹{trimmedCart.savedInr} in impulse padding!
+            Plea Deal saved you ₹{totalSavedFromOriginal} in impulse padding!
           </div>
         )}
 
@@ -158,12 +173,16 @@ export function MockDeliveryApp({
           <div className="flex items-center justify-between text-[11px] font-semibold">
             <span className="text-slate-500 uppercase tracking-wider flex items-center gap-1.5">
               <ShoppingBag className="w-3.5 h-3.5 text-slate-400" />
-              Cart Items ({preset.items.length})
+              Cart Items (
+              {trimmedCart
+                ? `${trimmedCart.keptItems.length}/${preset.items.length}`
+                : preset.items.length}
+              )
             </span>
             {trimmedCart ? (
               <span className="text-emerald-700 flex items-center gap-1">
                 <CheckCircle2 className="w-3.5 h-3.5" />
-                Trimmed (-₹{trimmedCart.savedInr})
+                Trimmed (-₹{totalSavedFromOriginal})
               </span>
             ) : hasPadding ? (
               <span className="text-amber-700 flex items-center gap-1">
@@ -181,13 +200,24 @@ export function MockDeliveryApp({
           <div className="space-y-1.5">
             {preset.items.map((item, idx) => {
               const padding = isPaddingItem(item);
-              const isRemoved = removedNames.has(item.name);
+              const keptMatch = trimmedCart
+                ? keptByName.get(item.name.trim().toLowerCase())
+                : item;
+              const isRemoved = Boolean(trimmedCart && !keptMatch);
+              const isReduced = Boolean(
+                trimmedCart &&
+                  keptMatch &&
+                  (keptMatch.quantity < item.quantity || keptMatch.priceInr < item.priceInr)
+              );
+              const reducedAmount = isReduced && keptMatch ? item.priceInr - keptMatch.priceInr : 0;
               return (
                 <div
                   key={`${item.name}-${idx}`}
                   className={`flex items-center justify-between p-2.5 rounded-xl border transition ${
                     isRemoved
                       ? 'bg-slate-50 border-slate-200 opacity-55'
+                      : isReduced
+                      ? 'bg-emerald-50/50 border-emerald-200'
                       : padding
                       ? 'bg-amber-50/60 border-amber-200'
                       : 'bg-slate-50/70 border-slate-200/80'
@@ -200,16 +230,26 @@ export function MockDeliveryApp({
                       }`}
                     >
                       {item.name}
-                      {item.quantity > 1 &&
-                      !item.name.toLowerCase().includes(`x${item.quantity}`) &&
-                      !item.name.toLowerCase().includes(`×${item.quantity}`)
-                        ? ` ×${item.quantity}`
-                        : ''}
+                      {isReduced && keptMatch ? (
+                        <span className="ml-1 font-mono text-[11px]">
+                          <span className="line-through text-slate-400">×{item.quantity}</span>{' '}
+                          <span className="text-emerald-700 font-bold">×{keptMatch.quantity}</span>
+                        </span>
+                      ) : (
+                        item.quantity > 1 &&
+                        !item.name.toLowerCase().includes(`x${item.quantity}`) &&
+                        !item.name.toLowerCase().includes(`×${item.quantity}`) &&
+                        ` ×${item.quantity}`
+                      )}
                     </div>
                     <div className="flex items-center gap-1.5 mt-0.5">
                       {isRemoved ? (
                         <span className="text-[10px] font-semibold text-emerald-700">
                           Removed by Plea Deal
+                        </span>
+                      ) : isReduced ? (
+                        <span className="text-[10px] font-semibold text-emerald-700">
+                          Reduced count (-₹{reducedAmount})
                         </span>
                       ) : padding ? (
                         <span className="text-[10px] font-medium text-amber-700">
@@ -220,13 +260,22 @@ export function MockDeliveryApp({
                       )}
                     </div>
                   </div>
-                  <span
-                    className={`font-mono text-xs font-bold shrink-0 ${
-                      isRemoved ? 'line-through text-slate-400' : 'text-slate-900'
-                    }`}
-                  >
-                    ₹{item.priceInr}
-                  </span>
+                  {isReduced && keptMatch ? (
+                    <div className="font-mono text-xs font-bold shrink-0 text-right">
+                      <span className="line-through text-slate-400 mr-1.5 font-normal">
+                        ₹{item.priceInr}
+                      </span>
+                      <span className="text-emerald-700">₹{keptMatch.priceInr}</span>
+                    </div>
+                  ) : (
+                    <span
+                      className={`font-mono text-xs font-bold shrink-0 ${
+                        isRemoved ? 'line-through text-slate-400' : 'text-slate-900'
+                      }`}
+                    >
+                      ₹{keptMatch ? keptMatch.priceInr : item.priceInr}
+                    </span>
+                  )}
                 </div>
               );
             })}
@@ -240,7 +289,16 @@ export function MockDeliveryApp({
           </div>
           <div className="flex justify-between text-slate-600">
             <span>Item Subtotal</span>
-            <span className="font-mono text-slate-800">₹{preset.itemSubtotalInr}</span>
+            {trimmedCart && keptSubtotal < preset.itemSubtotalInr ? (
+              <span className="font-mono">
+                <span className="line-through text-slate-400 mr-1.5">
+                  ₹{preset.itemSubtotalInr}
+                </span>
+                <strong className="text-slate-900">₹{keptSubtotal}</strong>
+              </span>
+            ) : (
+              <span className="font-mono text-slate-800">₹{keptSubtotal}</span>
+            )}
           </div>
           <div className="flex justify-between">
             <span className="text-slate-600">Delivery, Surge &amp; GST</span>
@@ -248,8 +306,8 @@ export function MockDeliveryApp({
           </div>
           {trimmedCart && (
             <div className="flex justify-between text-emerald-700">
-              <span>Plea Deal Junk Removed</span>
-              <span className="font-mono font-semibold">-₹{trimmedCart.savedInr}</span>
+              <span>Plea Deal Trimmed</span>
+              <span className="font-mono font-semibold">-₹{totalSavedFromOriginal}</span>
             </div>
           )}
           <div className="pt-1.5 border-t border-slate-100 flex justify-between items-baseline">
@@ -281,7 +339,14 @@ export function MockDeliveryApp({
           <span className="text-indigo-600 font-semibold">Guarded by ImpulseCourt</span>
         </div>
 
-        {checkoutUnlocked ? (
+        {isUnlockExpired && (
+          <div className="px-3 py-2 rounded-xl bg-amber-50 border border-amber-200 text-[11px] text-amber-900 font-semibold flex items-center gap-1.5">
+            <Clock className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+            <span>90s unlock window expired — tap Proceed to Pay to re-verify.</span>
+          </div>
+        )}
+
+        {checkoutUnlocked && !isUnlockExpired ? (
           <button
             type="button"
             onClick={() => onCompletePayment(displayedTotal)}
@@ -292,7 +357,7 @@ export function MockDeliveryApp({
               Complete Payment • Pay ₹{displayedTotal}
             </span>
             <span className="text-[11px] font-mono px-2 py-0.5 rounded-md bg-white/20">
-              Unlocked →
+              {unlockSecondsLeft !== null ? `${unlockSecondsLeft}s left →` : 'Unlocked →'}
             </span>
           </button>
         ) : (
